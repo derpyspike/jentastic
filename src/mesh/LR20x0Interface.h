@@ -7,6 +7,7 @@
 //
 // Restarting RX after a frame is a standby and the whole RX setup again, deaf throughout, where a continuous RX is still
 // listening. We keep that RX running instead, checking the chip is still in RX first.
+
 #ifndef RADIOLIB_LR2021_MAX_PACKET_LENGTH
 #define RADIOLIB_LR2021_MAX_PACKET_LENGTH 255
 #endif
@@ -109,14 +110,6 @@ template <class T> class LR20x0Interface : public RadioLibInterface
   protected:
     uint8_t lastRxDetector = 0;
 
-    /**
-     * Apply the Semtech DCDC sensitivity workaround (opt-in, godmode-only). Must be called after the LoRa
-     * modulation parameters have been set - i.e. after lora.begin() in init(), or after the
-     * setSpreadingFactor/setBandwidth/setCodingRate calls in reconfigure(), all of which re-run
-     * setLoRaModulationParams() and thereby reset the DCDC configure state. No-op unless built with
-     * -DLR2021_DCDC_WORKAROUND (and RADIOLIB_GODMODE). Logs success/failure; never fatal.
-     */
-    void applyDcdcWorkaround();
 
     // GetLoraPacketStatus's coding rate accumulates the bitwise OR of every received header's rate since reset,
     // so one frame at another rate corrupts it for the session - it even reports values DS Table 9-4 does not define.
@@ -142,6 +135,8 @@ template <class T> class LR20x0Interface : public RadioLibInterface
     uint32_t nextFrameDelayMsec() override;
     bool sendNextFrame() override;
     int readFrame(size_t &length) override;
+    /** DC-DC regulator after every begin(), LDO if the variant defines LR2021_REGULATOR_LDO. Warn-only. */
+    void applyRegulator();
 
   private:
     static const uint8_t FLRC_MAX_FRAME = 127;
@@ -162,7 +157,6 @@ template <class T> class LR20x0Interface : public RadioLibInterface
     uint32_t flrcPacketTimeMsec(uint32_t pl);
     static constexpr uint16_t FLRC_MIN_PREAMBLE_BITS = 32;
 
-  private:
     /** The chip's TX FIFO fill level in bytes; false on SPI failure */
     bool readTxFifoLevel(uint16_t &level);
 
@@ -197,6 +191,13 @@ template <class T> class LR20x0Interface : public RadioLibInterface
     static constexpr uint8_t LR20X0_CHIP_MODE_FS = 3;
     static constexpr uint8_t LR20X0_CHIP_MODE_RX = 4;
     static constexpr uint8_t LR20X0_CHIP_MODE_TX = 5;
+
+    bool readRxWatchdogChipMode(uint8_t &mode, bool &inRx) override
+    {
+        mode = readChipMode();
+        inRx = mode == LR20X0_CHIP_MODE_RX;
+        return true;
+    }
 
     /** RX was armed continuous and nothing has put the chip into standby since */
     bool rxArmedContinuous = false;

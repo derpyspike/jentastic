@@ -173,6 +173,9 @@ class JenCoreRepeater
     /** Remove the picked frame (sent or refused): folds a relayed flood's dupe sample into the contention estimate. */
     void clearPendingFrame();
 
+    /** Drop the picked frame without sending it (TX refused for good): not a contention sample, its hash is forgotten. */
+    void dropPendingFrame();
+
     /** The picked frame went on air: counts it and keeps the contention estimate from going stale. */
     void markRelayed();
 
@@ -217,6 +220,12 @@ class JenCoreRepeater
 
     /** Check an ADVERT payload's Ed25519 signature over pub_key || timestamp || app_data. */
     static bool verifyAdvert(const uint8_t *payload, size_t payloadLen);
+
+    /** Ed25519 verifications actually run; a payload already proven good is answered from a small cache instead. */
+    static uint32_t advertSignatureChecks;
+
+    /** Empty the cache of verified ADVERT payloads (tests start from a clean slate). */
+    static void forgetVerifiedAdverts();
 
     /**
      * Encode an ADVERT for this node: repeater type, signed over pub||timestamp||app_data exactly as JenCore's
@@ -269,6 +278,9 @@ class JenCoreRepeater
     static constexpr float REACTIVE_AIRTIME_CAP = 12.0f;
     static constexpr uint32_t REACTIVE_HARD_CAP_MS = 2000;
     static constexpr uint32_t DUPE_WINDOW_MS = 10000;
+    // An own frame (advert, reply) held back this long past its due time by the duty cycle or a busy channel is
+    // dropped: a queue full of stale own frames would leave no slot for relaying.
+    static constexpr uint32_t OWN_EXPIRY_MS = 10UL * 60 * 1000;
 
     // Contention estimate: EMA (x256 fixed point) of the per-relay dupe counts.
     static constexpr int EMA_SHIFT = 3;      // alpha = 1/8
@@ -395,6 +407,8 @@ class JenCoreRepeater
                     bool needsVerify = false);
     /** Index of a free slot, evicting the worst queued flood that ranks below `priority` if none is free; -1 if none. */
     int claimSlot(uint8_t priority);
+    /** Drop a frame that never went on air: forget its hash so a later copy may be relayed, and count it dropped. */
+    void discardUnsent(int index);
     /** Index of the frame to send next: best priority among the due ones, else the soonest to become due. -1 if empty. */
     int pickNext() const;
     void release(int index);

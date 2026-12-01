@@ -1,9 +1,9 @@
 #include "NRF52Bluetooth.h"
 #include "BLEDfuSecure.h"
 #include "BluetoothCommon.h"
-#include "HardwareRNG.h"
 #include "PowerFSM.h"
 #include "SPILock.h"
+#include "concurrency/OSThread.h"
 #include "configuration.h"
 #include "error.h"
 #include "main.h"
@@ -187,7 +187,15 @@ static uint16_t connectionHandle = BLE_CONN_HANDLE_INVALID;
 
 static bool passkeyShowing;
 
-class BluetoothPhoneAPI : public PhoneAPI
+/**
+ * The phone API for BLE. A ToRadio write arrives in the SoftDevice event task, but handling it reaches mesh state the
+ * main loop owns (the JenCore relay queue, node tables, secrets) without a lock. So the write is left in lastToRadio
+ * and handled by runOnce() on the main loop. The event task never blocks for long: it must keep serving the BLE events a
+ * notify from the main loop waits for. Only a write that arrives while the previous one is still pending waits, briefly;
+ * if the main loop is still busy after that, the write is dropped. The event task never handles a write itself, and a
+ * disconnect closes the API on the main loop too, so no PhoneAPI state is ever touched from two tasks.
+ */
+class BluetoothPhoneAPI : public PhoneAPI, public concurrency::OSThread
 {
     /**
      * Subclasses can use this as a hook to provide custom notifications for their transport (i.e. bluetooth notifies)
@@ -203,8 +211,55 @@ class BluetoothPhoneAPI : public PhoneAPI
     /// Check the current underlying physical link to see if the client is currently connected
     virtual bool checkIsConnected() override { return Bluefruit.connected(connectionHandle); }
 
+    virtual int32_t runOnce() override
+    {
+        if (pendingLen != 0) {
+            handleToRadio(lastToRadio, pendingLen);
+            pendingLen = 0; // only now may the event task reuse lastToRadio
+        }
+        if (closePending) {
+            close();
+            // Clear the last ToRadio packet buffer to avoid rejecting first packet from new connection
+            memset(lastToRadio, 0, sizeof(lastToRadio));
+            closePending = false; // only now may the event task start a new write
+        }
+        return INT32_MAX; // idle until the next write or disconnect wakes it
+    }
+
   public:
-    BluetoothPhoneAPI() { api_type = TYPE_BLE; }
+    BluetoothPhoneAPI() : concurrency::OSThread("BLEToRadio") { api_type = TYPE_BLE; }
+
+    /// From the event task: wait (bounded) for the previous write or close to be handled; false if the main loop is still on it.
+    bool waitUntilIdle()
+    {
+        constexpr uint32_t MAX_WAIT_MS = 200;
+        for (uint32_t waited = 0; pendingLen != 0 || closePending; waited++) {
+            if (waited >= MAX_WAIT_MS)
+                return false;
+            vTaskDelay(pdMS_TO_TICKS(1));
+        }
+        return true;
+    }
+
+    /// From the event task: the write now in lastToRadio is for the main loop to handle.
+    void handOverToMainLoop(uint16_t len)
+    {
+        pendingLen = len;
+        setIntervalFromNow(0);
+        concurrency::mainDelay.interrupt();
+    }
+
+    /// From the event task: the link is gone, the main loop closes the API once it has handled any write still pending.
+    void requestClose()
+    {
+        closePending = true;
+        setIntervalFromNow(0);
+        concurrency::mainDelay.interrupt();
+    }
+
+  private:
+    volatile uint16_t pendingLen = 0;
+    volatile bool closePending = false;
 };
 
 static BluetoothPhoneAPI *bluetoothPhoneAPI;
@@ -256,12 +311,9 @@ void onDisconnect(uint16_t conn_handle, uint8_t reason)
 #endif
     if (conn_handle == connectionHandle) {
         connectionHandle = BLE_CONN_HANDLE_INVALID;
-        if (bluetoothPhoneAPI) {
-            bluetoothPhoneAPI->close();
-        }
-
-        // Clear the last ToRadio packet buffer to avoid rejecting first packet from new connection
-        memset(lastToRadio, 0, sizeof(lastToRadio));
+        // The main loop handles a write still pending, then closes the API and clears lastToRadio (see runOnce()).
+        if (bluetoothPhoneAPI)
+            bluetoothPhoneAPI->requestClose();
 
         // Notify UI (or any other interested firmware components)
         meshtastic::BluetoothStatus newStatus(meshtastic::BluetoothStatus::ConnectionState::DISCONNECTED);
@@ -419,10 +471,16 @@ void onToRadioWrite(uint16_t conn_hdl, BLECharacteristic *chr, uint8_t *data, ui
 {
     markPhoneConnection(conn_hdl);
     LOG_INFO("toRadioWriteCb data %p, len %u", data, len);
+    if (!bluetoothPhoneAPI->waitUntilIdle()) {
+        // The main loop is stuck on the previous write. Handling this one here would race it on the same PhoneAPI state,
+        // so it is dropped: the phone resyncs, a corrupted node table would not recover.
+        LOG_WARN("ToRadio dropped: main loop busy");
+        return;
+    }
     if (memcmp(lastToRadio, data, len) != 0) {
         LOG_DEBUG("New ToRadio packet");
         memcpy(lastToRadio, data, len);
-        bluetoothPhoneAPI->handleToRadio(data, len);
+        bluetoothPhoneAPI->handOverToMainLoop(len);
     } else {
         LOG_DEBUG("Drop dup ToRadio packet we just saw");
     }
@@ -504,9 +562,14 @@ void setupMeshService(void)
     }
 #endif
 }
-static uint32_t configuredPasskey;
+// False if Bluefruit.begin() failed: Bluefruit is then unusable, and Advertising.start() faults on a timer that
+// was never created. nrf52Bluetooth is set all the same, so PowerFSM keeps calling in here.
+static bool bleStarted = false;
 void NRF52Bluetooth::shutdown()
 {
+    if (!bleStarted)
+        return;
+
     // Shutdown bluetooth for minimum power draw
     LOG_INFO("Disable NRF52 bluetooth");
     Bluefruit.Security.setPairPasskeyCallback(NRF52Bluetooth::onUnwantedPairing); // Actively refuse (during factory reset)
@@ -521,6 +584,9 @@ void NRF52Bluetooth::startDisabled()
 {
     // Setup Bluetooth
     nrf52Bluetooth->setup();
+    if (!bleStarted)
+        return;
+
     // Shutdown bluetooth for minimum power draw
     Bluefruit.Advertising.stop();
     Bluefruit.setTxPower(-40); // Minimum power
@@ -559,6 +625,8 @@ void NRF52Bluetooth::setup()
         RECORD_CRITICALERROR(meshtastic_CriticalErrorCode_UNSPECIFIED);
         return;
     }
+    bleStarted = true;
+
     // Clear existing data.
     Bluefruit.Advertising.stop();
     Bluefruit.Advertising.clearData();
@@ -568,15 +636,16 @@ void NRF52Bluetooth::setup()
 #endif
     if (config.bluetooth.mode != meshtastic_Config_BluetoothConfig_PairingMode_NO_PIN) {
         if (config.bluetooth.mode == meshtastic_Config_BluetoothConfig_PairingMode_FIXED_PIN) {
-            configuredPasskey = config.bluetooth.fixed_pin;
+            // setPIN() rejects anything but exactly 6 digits, so a PIN like 012345 needs its leading zero.
+            char pinString[12];
+            snprintf(pinString, sizeof(pinString), "%06lu", (unsigned long)config.bluetooth.fixed_pin);
+            LOG_INFO("Bluetooth pin set to '%s'", pinString);
+            Bluefruit.Security.setPIN(pinString);
         } else {
-            uint32_t hwrand = 0;
-            HardwareRNG::fill(reinterpret_cast<uint8_t *>(&hwrand), sizeof(hwrand));
-            configuredPasskey = hwrand % 900000u + 100000u;
+            // No static passkey: the SoftDevice generates a fresh one for each pairing, which also lets it
+            // negotiate LE Secure Connections.
+            LOG_INFO("Use random passkey per pairing");
         }
-        auto pinString = std::to_string(configuredPasskey);
-        LOG_INFO("Bluetooth pin set to '%i'", configuredPasskey);
-        Bluefruit.Security.setPIN(pinString.c_str());
         Bluefruit.Security.setIOCaps(true, false, false);
         Bluefruit.Security.setPairPasskeyCallback(NRF52Bluetooth::onPairingPasskey);
         Bluefruit.Security.setPairCompleteCallback(NRF52Bluetooth::onPairingCompleted);
@@ -651,6 +720,9 @@ void NRF52Bluetooth::setup()
 }
 void NRF52Bluetooth::resumeAdvertising()
 {
+    if (!bleStarted)
+        return;
+
     // shutdown() latches onUnwantedPairing to actively refuse pairing (used on the factory-reset /
     // BT-disable teardown path). The real pairing passkey callback is installed only in setup(), but a
     // shutdown()->resumeAdvertising() re-enable cycle skips setup() entirely (see setBluetoothEnable() in
@@ -709,9 +781,7 @@ bool NRF52Bluetooth::onPairingPasskey(uint16_t conn_handle, uint8_t const passke
 
 #if HAS_SCREEN && !defined(MESHTASTIC_EXCLUDE_SCREEN)
     if (screen) {
-        std::string configuredPasskeyText = std::to_string(configuredPasskey);
-        std::string ble_message =
-            "Bluetooth\nPIN\n[M]" + configuredPasskeyText.substr(0, 3) + " " + configuredPasskeyText.substr(3, 6);
+        std::string ble_message = "Bluetooth\nPIN\n[M]" + textkey.substr(0, 3) + " " + textkey.substr(3, 3);
         // Use the pairing_pin notification type so the lockdown UI short-
         // circuit (Screen.cpp updateUiFrame) allows the overlay through
         // even on a locked device - see H13 audit fix. The banner content

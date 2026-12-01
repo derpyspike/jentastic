@@ -15,6 +15,7 @@
 #include "JenCoreContacts.h"
 #include "JenCoreDedup.h"
 #include "JenCoreRepeater.h"
+#include "JenCoreRepeaterNames.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -134,6 +135,12 @@ class JenCoreCompanion
     /// for 0,0 (no position) or a position the node DB already holds.
     void updatePosition(uint32_t nodeNum, int32_t latMicro, int32_t lonMicro);
 
+    /// True when an ADVERT position (degrees x 1e6) lies on the globe; only then is x10 into Meshtastic units safe.
+    static constexpr bool isValidPositionMicro(int32_t latMicro, int32_t lonMicro)
+    {
+        return latMicro >= -90000000 && latMicro <= 90000000 && lonMicro >= -180000000 && lonMicro <= 180000000;
+    }
+
     /// Remember who wrote a bridged channel text (by the packet id the client sees), so a reply to it can name them.
     void noteRecentText(uint32_t packetId, const char *sender);
     const char *recentSender(uint32_t packetId) const;
@@ -197,6 +204,7 @@ class JenCoreCompanion
 
     static constexpr size_t CONTACTS_MAX = 32;
     JenCoreContacts<CONTACTS_MAX> contacts;
+    JenCoreRepeaterNames<JENCORE_REPEATER_NAMES_MAX> repeaterNames;
 
   private:
     static constexpr size_t DEDUP_ENTRIES = 64;
@@ -242,7 +250,7 @@ class JenCoreCompanion
     PendingAck pending[PENDING_ACKS];
 
     void handleGroupText(const uint8_t *raw, size_t len, const JenCoreRepeater::FrameInfo &info, float snr, int32_t rssi);
-    void handleAdvert(const uint8_t *raw, size_t len, const JenCoreRepeater::FrameInfo &info);
+    void handleAdvert(const uint8_t *raw, size_t len, const JenCoreRepeater::FrameInfo &info, float snr);
     void handleDirectText(const uint8_t *raw, size_t len, const JenCoreRepeater::FrameInfo &info, float snr, int32_t rssi);
     void handleAck(const uint8_t *raw, size_t len, const JenCoreRepeater::FrameInfo &info);
     void handlePathAck(const uint8_t *raw, size_t len, const JenCoreRepeater::FrameInfo &info);

@@ -34,6 +34,7 @@
 #include "mesh/Throttle.h"
 #include "modules/NexusModule.h"
 #include "modules/NexusTxHook.h"
+#include "NexusVoltRuleCheck.h"
 #if NEXUS_ENABLE_EXTERNAL_FLASH && defined(ARCH_NRF52)
 #include "platform/nrf52/NexusExtStorage.h"
 #endif
@@ -4991,8 +4992,8 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
             return;
         }
 
-        // Parse slot: 1..4
-        if (*p < '1' || *p > '4') {
+        // Parse slot: one digit followed by a space or the end. "VOLT 40" is not slot 4 plus a clear token.
+        if (*p < '1' || *p > '4' || (p[1] != '\0' && p[1] != ' ')) {
             snprintf(replyMsg, sizeof(replyMsg), "JT VOLT: Invalid slot '%s'. Use 1..4.", p);
             return;
         }
@@ -5037,16 +5038,28 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
         int tlen = 0;
         while (*p && *p != ' ' && tlen < (int)sizeof(tokVolt) - 1) tokVolt[tlen++] = *p++;
         tokVolt[tlen] = '\0';
+        if (*p && *p != ' ') {
+            snprintf(replyMsg, sizeof(replyMsg), "JT VOLT: voltage token too long");
+            return;
+        }
         while (*p == ' ') p++;
 
         tlen = 0;
         while (*p && *p != ' ' && tlen < (int)sizeof(tokDir) - 1) tokDir[tlen++] = *p++;
         tokDir[tlen] = '\0';
+        if (*p && *p != ' ') {
+            snprintf(replyMsg, sizeof(replyMsg), "JT VOLT: direction token too long");
+            return;
+        }
         while (*p == ' ') p++;
 
         tlen = 0;
         while (*p && *p != ' ' && tlen < (int)sizeof(tokAct) - 1) tokAct[tlen++] = *p++;
         tokAct[tlen] = '\0';
+        if (*p && *p != ' ') {
+            snprintf(replyMsg, sizeof(replyMsg), "JT VOLT: action token too long");
+            return;
+        }
         while (*p == ' ') p++;
 
         if (tokVolt[0] == '\0' || tokDir[0] == '\0' || tokAct[0] == '\0') {
@@ -5106,6 +5119,28 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
             ch = 2; p += 3; while (*p == ' ') p++;
         } else if (strncasecmp(p, "BAT", 3) == 0 && (p[3] == ' ' || p[3] == '\0')) {
             ch = 0; p += 3; while (*p == ' ') p++;
+        }
+
+        // Refuse a rule that would strand the node asleep where no remote command can reach it.
+        meshtastic::VoltRuleProposal proposal;
+        proposal.hibernate = (act == NEXUS_VOLT_ACT_HIBERNATE);
+        proposal.wake = (act == NEXUS_VOLT_ACT_WAKE);
+        proposal.fallingEdge = (dir == NEXUS_VOLT_DIR_LOW);
+        proposal.mv = targetMv;
+        proposal.currentMv = getVoltageReadingMv(ch);
+        for (int i = 0; i < 4; i++) {
+            const NexusVoltRule &other = volt_rules[i];
+            if (i == slot - 1 || other.action == NEXUS_VOLT_ACT_NONE || other.mv == 0)
+                continue;
+            if (other.action == NEXUS_VOLT_ACT_HIBERNATE && other.mv > proposal.highestOtherHibMv)
+                proposal.highestOtherHibMv = other.mv;
+            if (other.action == NEXUS_VOLT_ACT_WAKE &&
+                (proposal.lowestOtherWakeMv == 0 || other.mv < proposal.lowestOtherWakeMv))
+                proposal.lowestOtherWakeMv = other.mv;
+        }
+        if (const char *problem = meshtastic::voltRuleStrandsNode(proposal)) {
+            snprintf(replyMsg, sizeof(replyMsg), "JT VOLT: [%d] refused, %s", slot, problem);
+            return;
         }
 
         NexusVoltRule &rule = volt_rules[slot - 1];

@@ -18,6 +18,7 @@ struct JenCoreContact {
     uint8_t pub[32] = {};
     char name[NAME_LEN] = {};
     uint32_t nodeNum = 0;
+    uint32_t lastAdvert = 0; // timestamp of the last signed advert taken, to reject replays
     uint8_t secret[32] = {}; // ECDH shared secret, valid once hasSecret
     bool hasSecret = false;
     uint32_t lastUsed = 0; // LRU stamp; 0 marks a free slot

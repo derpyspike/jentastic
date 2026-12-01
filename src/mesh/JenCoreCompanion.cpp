@@ -21,6 +21,7 @@
 #include "Router.h"
 #include "Throttle.h"
 #include "TypeConversions.h"
+#include "UptimeClock.h"
 #include "gps/RTC.h"
 #include "mesh-pb-constants.h"
 #include "meshUtils.h"
@@ -774,7 +775,7 @@ void JenCoreCompanion::handleFrame(const uint8_t *raw, size_t len, float snr, in
         handleGroupText(raw, len, info, snr, rssi);
         break;
     case 0x04: // ADVERT
-        handleAdvert(raw, len, info);
+        handleAdvert(raw, len, info, snr);
         break;
     case 0x02: // TXT_MSG
         handleDirectText(raw, len, info, snr, rssi);
@@ -901,7 +902,7 @@ bool JenCoreCompanion::ensureSecret(JenCoreContact &c)
     return c.hasSecret;
 }
 
-void JenCoreCompanion::handleAdvert(const uint8_t *raw, size_t len, const JenCoreRepeater::FrameInfo &info)
+void JenCoreCompanion::handleAdvert(const uint8_t *raw, size_t len, const JenCoreRepeater::FrameInfo &info, float snr)
 {
     // ADVERT payload: public key (32), timestamp (4), signature (64), then app data: a flags byte (node type in the
     // low nibble, 0x10 position, 0x20/0x40 reserved features, 0x80 name) followed by those fields in that order.
@@ -913,6 +914,7 @@ void JenCoreCompanion::handleAdvert(const uint8_t *raw, size_t len, const JenCor
     if (memcmp(payload, identityPub, 32) == 0)
         return; // our own advert coming back
 
+    const uint32_t advertTime = readLe32(&payload[32]);
     const uint8_t flags = payload[appDataAt];
     const uint8_t type = flags & 0x0F;
     const bool repeater = type == JenCoreRepeater::ADV_TYPE_REPEATER;
@@ -927,6 +929,8 @@ void JenCoreCompanion::handleAdvert(const uint8_t *raw, size_t len, const JenCor
         latMicro = (int32_t)readLe32(&payload[at]);
         lonMicro = (int32_t)readLe32(&payload[at + 4]);
         at += 8;
+        if (!isValidPositionMicro(latMicro, lonMicro))
+            latMicro = lonMicro = 0; // a bogus position is dropped: x10 into Meshtastic units would overflow int32
     }
     if (flags & 0x20)
         at += 2;
@@ -954,25 +958,39 @@ void JenCoreCompanion::handleAdvert(const uint8_t *raw, size_t len, const JenCor
         const bool known = lite && nodeInfoLiteHasUser(lite) && lite->public_key.size == 32 &&
                            memcmp(lite->public_key.bytes, payload, 32) == 0 &&
                            strncmp(lite->long_name, name, utf8PrefixLen(name, sizeof(lite->long_name) - 6)) == 0;
-        if (!known && !JenCoreRepeater::verifyAdvert(payload, info.payload_len))
+        // Repeater names are public too: verify even a known repeater's advert, and let the table drop older replays.
+        if (!JenCoreRepeater::verifyAdvert(payload, info.payload_len))
+            return;
+        JenCoreHeard heard;
+        heard.snr = snr;
+        heard.hops = info.path_hash_count;
+        heard.type = JenCoreRepeater::ADV_TYPE_REPEATER;
+        heard.uptimeSecs = Time::getUptimeSecs();
+        heard.advertTime = advertTime;
+        if (!repeaterNames.learn(payload, name, heard))
             return;
         ensureSenderNode(num, name, false, payload, meshtastic_Config_DeviceConfig_Role_REPEATER);
         updatePosition(num, latMicro, lonMicro);
         return;
     }
 
-    // A contact we already trust under the same name only needs its LRU stamp refreshed: skip the signature check.
     JenCoreContact *known = contacts.findByPub(payload);
+    if (known && advertTime < known->lastAdvert)
+        return; // an older signed advert is a replay
+    // The key and name are public, so even a known contact's advert must be signed: otherwise anyone could move it on
+    // the map or fake its route. Later copies of the same advert are answered from the verified cache.
+    if (!JenCoreRepeater::verifyAdvert(payload, info.payload_len))
+        return;
     if (known && strcmp(known->name, name) == 0) {
+        known->lastAdvert = advertTime;
         contacts.touch(known);
         ensureSenderNode(known->nodeNum, known->name, true, known->pub); // brings a node made before keys were set up along
         updatePosition(known->nodeNum, latMicro, lonMicro);
         return;
     }
-    if (!JenCoreRepeater::verifyAdvert(payload, info.payload_len))
-        return;
 
     JenCoreContact *c = contacts.upsert(payload, name);
+    c->lastAdvert = advertTime;
     if (!known)
         contactsLearned++;
     ensureSenderNode(c->nodeNum, c->name, true, c->pub);
