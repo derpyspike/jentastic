@@ -1,6 +1,7 @@
 #pragma once
 #if RADIOLIB_EXCLUDE_LR2021 != 1
 #include "RadioLibInterface.h"
+#include "LR20x0Band.h"
 
 // After TX_DONE the LR2021 waits in standby for the radio thread to restart RX, which a main-loop hold can stretch. With the
 // readout task, the TX_DONE interrupt has the task restart it instead.
@@ -97,6 +98,7 @@ template <class T> class LR20x0Interface : public RadioLibInterface
     virtual uint8_t sfForRxDetector(uint8_t detector) override;
     virtual uint8_t lastRxDetectorIndex() const override { return lastRxDetector; }
     virtual float getLastRxFrequencyError() override;
+    float readFrequencyError() override { return getLastRxFrequencyError(); }
     virtual uint8_t getLastRxCodingRate() override;
     virtual int16_t setSyncWordLive(uint8_t syncword) override;
     virtual uint8_t getSyncWord() const override;
@@ -161,6 +163,9 @@ template <class T> class LR20x0Interface : public RadioLibInterface
 
     /** The chip's TX FIFO fill level in bytes; false on SPI failure */
     bool readTxFifoLevel(uint16_t &level);
+
+    /** All 9 data bytes of GetLoraPacketStatus (RadioLib reads 6, without freq_offset); false on SPI failure */
+    bool readLoRaPacketStatus(uint8_t (&status)[LR2021_LORA_PACKET_STATUS_LEN]);
 
     /** Chip-side re-init shared by the band-hop and recovery paths: front-end GPIOs, begin(), CRC, RF switch, RX gain */
     bool fullBegin(float freq);

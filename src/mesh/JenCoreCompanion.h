@@ -235,7 +235,7 @@ class JenCoreCompanion
     uint16_t lastFrameRelayNode = 0;
     uint8_t lastFrameHops = 0;
     uint8_t lastFramePathLen = 0;
-    static constexpr size_t FRAME_PATH_CAP = 24;
+    static constexpr size_t FRAME_PATH_CAP = sizeof(meshtastic_MeshPacket_jc_path_t::bytes); // = MeshPacket.jc_path
     uint8_t lastFramePath[FRAME_PATH_CAP] = {};
 
     /// A direct message on air whose ACK we are waiting for.

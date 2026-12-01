@@ -5247,11 +5247,11 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                     pol.setRole(sf, value, ram);
                 else
                     pol.setMode(sf, value, ram);
-                const bool saved = ram || saveVault();
+                // Never writes the vault (Jenny): without RAM this sets the value /nexus SAVE keeps
                 const uint8_t eff = isRole ? pol.role(sf) : pol.mode(sf);
-                size_t l = snprintf(replyMsg, sizeof(replyMsg), "JT %s: SF%u %s%s%s", label, (unsigned)sf,
+                size_t l = snprintf(replyMsg, sizeof(replyMsg), "JT %s: SF%u %s%s", label, (unsigned)sf,
                                     eff == ::nexus::SfRelayPolicy::UNSET ? "general" : (isRole ? sfRoleName(eff) : sfModeName(eff)),
-                                    ram ? " (RAM)" : "", saved ? "" : " (vault save failed)");
+                                    ram ? " (RAM until reboot)" : " (/nexus SAVE keeps it)");
                 // No Meshtastic packet arrives on an SF that is not the main one (or a Meshtastic TIER side)
                 bool meshtasticSf = sf == NexusTxHook::homeSf(router ? router->getInterface() : nullptr) &&
                                     (!multiSFConfig.enabled || nexus::tierCarriesProtocol(multiSFConfig.main_protocol, nexus::TIER_MESHTASTIC));

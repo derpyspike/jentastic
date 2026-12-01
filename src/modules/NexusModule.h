@@ -1589,27 +1589,31 @@ inline uint8_t nexusCRDisplay(uint8_t rxCR) {
 // `static` in NexusModule.cpp before the NexusCommands.cpp split.
 // `inline` here = C++17 inline variable: single definition, one canonical
 // instance across TUs, same memory location as before.
+// Fields by size, no padding between them (24 B, was 28): both tables sit in static RAM on every board, and
+// classic ESP32 (m5stack-core) ran out of DRAM on 2.8.3. Accessed by name only, never stored as bytes.
 struct NexusSignalEntry {
     uint32_t from;
-    int8_t rssi;
     float snr;
     float freqError;
     uint32_t timestamp;
+    uint32_t relay_node;
+    int8_t rssi;
     uint8_t hop_limit;
     uint8_t hop_start;
-    uint32_t relay_node;
 };
+static_assert(sizeof(NexusSignalEntry) == 24, "NexusSignalEntry: keep the fields ordered by size");
 inline NexusSignalEntry nexus_sigint_log[32] = {};
 inline uint8_t nexus_sigint_idx = 0;
 inline uint8_t nexus_sigint_count = 0;
 
-struct NexusNetScanEntry {
+struct NexusNetScanEntry { // fields by size: 16 B, was 20
     uint32_t nodeID;
-    int8_t rssi;
     float snr;
     float freqErr;
+    int8_t rssi;
     uint8_t relay;
 };
+static_assert(sizeof(NexusNetScanEntry) == 16, "NexusNetScanEntry: keep the fields ordered by size");
 inline NexusNetScanEntry nexus_netscan_db[50] = {};
 inline uint8_t nexus_netscan_count = 0;
 

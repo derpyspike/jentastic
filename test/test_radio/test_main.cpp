@@ -3,7 +3,8 @@
 // Why: modem parameters, slot selection and stale-IRQ handling decide whether the radio
 // hears and transmits on the right channel.
 // Regression guarded: a preset clamp, a slot formula, or a stale RX flag re-arming a frame
-// too early.
+// too early; the LR2021 per-packet frequency error (GetLoraPacketStatus freq_offset, bytes 6-8,
+// signed 24-bit Hz) read from the wrong bytes, unsigned, or sign-extended from the wrong bit.
 
 #include "Channels.h"
 #include "DisplayFormatters.h"
@@ -24,6 +25,23 @@
 #include "support/MockMeshService.h"
 
 static MockMeshService *mockMeshService;
+
+// freq_offset is the last 3 of the 9 data bytes, MSB first; the 6 RadioLib decodes must not leak in
+static void test_lr2021LoraFreqOffset_signed24BitHzFromBytes6To8()
+{
+    uint8_t s[LR2021_LORA_PACKET_STATUS_LEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00};
+    TEST_ASSERT_EQUAL_INT32(0, lr2021LoraFreqOffsetHz(s));
+    s[6] = 0x00, s[7] = 0x05, s[8] = 0xDC; // +1500 Hz
+    TEST_ASSERT_EQUAL_INT32(1500, lr2021LoraFreqOffsetHz(s));
+    s[6] = 0xFF, s[7] = 0xFA, s[8] = 0x24; // -1500 Hz
+    TEST_ASSERT_EQUAL_INT32(-1500, lr2021LoraFreqOffsetHz(s));
+    s[6] = 0xFF, s[7] = 0xFF, s[8] = 0xFF;
+    TEST_ASSERT_EQUAL_INT32(-1, lr2021LoraFreqOffsetHz(s));
+    s[6] = 0x7F, s[7] = 0xFF, s[8] = 0xFF; // largest positive
+    TEST_ASSERT_EQUAL_INT32(8388607, lr2021LoraFreqOffsetHz(s));
+    s[6] = 0x80, s[7] = 0x00, s[8] = 0x00; // most negative
+    TEST_ASSERT_EQUAL_INT32(-8388608, lr2021LoraFreqOffsetHz(s));
+}
 
 static void test_lr20x0BandClassification()
 {
@@ -1542,6 +1560,7 @@ void setup()
     RUN_TEST(test_earlyRelay_otherRolesUnchanged);
     RUN_TEST(test_lr20x0CustomLfPaBandCoversOnly500To1000MHz);
     RUN_TEST(test_lr20x0BandHopDetection);
+    RUN_TEST(test_lr2021LoraFreqOffset_signed24BitHzFromBytes6To8);
     RUN_TEST(test_lr20x0ReconfigurePathSelection);
     RUN_TEST(test_bwCodeToKHz_specialMappings);
     RUN_TEST(test_bwCodeToKHz_passthrough);

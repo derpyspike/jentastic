@@ -781,7 +781,14 @@ template <typename T> int16_t LR20x0Interface<T>::setSpreadingFactorLive(uint8_t
 
 template <typename T> float LR20x0Interface<T>::getLastRxFrequencyError()
 {
-    return 0.0f; // no public getFrequencyError() on LR2021 in the pinned RadioLib yet
+    // freq_offset of the last LoRa packet, in Hz, as the chip latched it at RxDone (0 if the read fails). LoRa only: an
+    // alternate modem's frame (FLRC) has its own status command.
+    if (meshtastic::nexusModule && meshtastic::nexusModule->altModem.mode != 0)
+        return 0.0f;
+    uint8_t status[LR2021_LORA_PACKET_STATUS_LEN] = {0};
+    if (!readLoRaPacketStatus(status))
+        return 0.0f;
+    return (float)lr2021LoraFreqOffsetHz(status);
 }
 
 template <typename T> uint8_t LR20x0Interface<T>::getLastRxCodingRate()
@@ -895,14 +902,9 @@ template <typename T> void LR20x0Interface<T>::addReceiveMetadata(meshtastic_Mes
         lastRxDetector = 0;
     }
 
-    // TODO (Nexus-28005): re-populate rx_frequency_error once RadioLib exposes
-    // getFrequencyError() on the LR2021 module. SX126xInterface.cpp:410 and
-    // SX128xInterface.cpp:262 both call lora.getFrequencyError() today; that call
-    // returns 0 (no-op) on LR20x0. The Semtech LR2021 chip exposes the modem-side
-    // frequency-error correction register (RADIOLIB_LR2021_REG_LORA_EXT_FREQ_ERR_CTRL
-    // at LR2021_registers.h:17), and a future RadioLib release will surface it as a
-    // getter. Until then LR2021 reports rx_frequency_error == 0 here, mirroring the
-    // pre-Nexus-28005 behavior across the other LR20x0 derivatives.
+    // freq_offset from the same packet status (bytes 6-8, which RadioLib's getLoRaPacketStatus() does not read)
+    if (statErr == RADIOLIB_ERR_NONE)
+        mp->rx_frequency_error = getLastRxFrequencyError();
 }
 
 /** We override to turn on transmitter power as needed.
@@ -951,6 +953,18 @@ template <typename T> void LR20x0Interface<T>::discardUnreadRxFrame()
 {
     // The FIFO appends, so a frame left in it is read out as the start of the next one, which then fails to decode
     module.SPIwriteStream((uint16_t)RADIOLIB_LR2021_CMD_CLEAR_RX_FIFO, NULL, 0, true, true); // private in RadioLib
+}
+
+template <typename T> bool LR20x0Interface<T>::readLoRaPacketStatus(uint8_t (&status)[LR2021_LORA_PACKET_STATUS_LEN])
+{
+    // As readTxFifoLevel(): the command, then the reply in a second transfer with no command in front
+    if (module.SPIwriteStream((uint16_t)RADIOLIB_LR2021_CMD_GET_LORA_PACKET_STATUS, NULL, 0, true, false) != RADIOLIB_ERR_NONE)
+        return false;
+    const Module::BitWidth_t width = module.spiConfig.widths[RADIOLIB_MODULE_SPI_WIDTH_CMD];
+    module.spiConfig.widths[RADIOLIB_MODULE_SPI_WIDTH_CMD] = Module::BITS_0;
+    const int16_t res = module.SPIreadStream((uint16_t)RADIOLIB_LR2021_CMD_NOP, status, sizeof(status), true, false);
+    module.spiConfig.widths[RADIOLIB_MODULE_SPI_WIDTH_CMD] = width;
+    return res == RADIOLIB_ERR_NONE;
 }
 
 template <typename T> bool LR20x0Interface<T>::readTxFifoLevel(uint16_t &level)
