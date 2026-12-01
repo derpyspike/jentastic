@@ -9,6 +9,7 @@
 
 #include "modules/NexusModule.h"
 #include "modules/NexusTxHook.h"
+#include "mesh/NexusSfRelay.h"
 
 /*
  * Nexus module implementation.
@@ -755,6 +756,7 @@ void NexusModule::sniffPacket(const meshtastic_MeshPacket &mp) {
 }
 
 bool NexusModule::wantPacket(const meshtastic_MeshPacket *p) {
+    noteTierRequest(p);
     // Nexus: NETSCAN Collection (with deduplication)
     if (netscan_active && p->from != 0 && p->from != myNodeInfo.my_node_num) {
         bool found = false;
@@ -1346,11 +1348,17 @@ int NexusModule::nexus_base64_decode(unsigned char *out, size_t out_len, size_t 
     int val = 0, valb = -8;
     size_t count = 0;
     for (const char *p = in; *p; p++) {
-        if (b64_table[(int)*p] == -1) continue;
-        val = (val << 6) + b64_table[(int)*p];
+        // unsigned: a signed char >= 0x80 would index before the table;
+        // the table only lists ASCII, so bytes >= 0x80 are skipped.
+        const unsigned char c = (unsigned char)*p;
+        if (c >= 128 || b64_table[c] == -1) continue;
+        val = (val << 6) + b64_table[c];
         valb += 6;
         if (valb >= 0) {
-            if (count >= out_len) return -1;
+            if (count >= out_len) {
+                *out_written = count;
+                return -1; // input decodes to more than out_len bytes
+            }
             out[count++] = (uint8_t)((val >> valb) & 0xFF);
             valb -= 8;
         }
@@ -2526,6 +2534,25 @@ ProcessMessage NexusModule::handleReceived(const meshtastic_MeshPacket &mp) {
 
             LOG_INFO("Nexus: Command context check - isDM: %d, Channel: '%s', isNexusChannel: %d, isInternal: %d", isDM, ch ? ch->settings.name : "NULL", isNexusChannel, isInternal);
 
+            // /nexus runs only on a Nexus channel, from our own phone too; -local is the one prefix for any channel,
+            // and only from this node. Checked before the replay ring so other channels neither fill it nor get a
+            // reply there.
+            switch (nexus::nexusChannelRule(isInternal, isNexusChannel, isDM, isLocalOnly)) {
+            case nexus::NexusChannelRule::NotNexusChannel: {
+                LOG_WARN("Nexus: /nexus from this node on channel %u ('%s') refused: not a Nexus channel", (unsigned)mp.channel,
+                         ch ? ch->settings.name : "");
+                static const char notice[] = "JT: /nexus only runs on a Nexus channel. Use /nexus-local here.";
+                sendToPhone(0xFFFFFFFF, mp.channel, mp.id, notice, sizeof(notice) - 1);
+                return ProcessMessage::CONTINUE;
+            }
+            case nexus::NexusChannelRule::Ignored:
+                LOG_WARN("Nexus: SECURITY REJECTED /nexus from !%08x — not a Nexus channel", (unsigned)mp.from);
+                return ProcessMessage::CONTINUE;
+            case nexus::NexusChannelRule::LocalOverMesh: // refused below, with a reply only where the sender is authorized
+            case nexus::NexusChannelRule::Allowed:
+                break;
+            }
+
             // Replay protection (Nexus-28004, 2026-08-31): a duplicate
             // MeshPacket.id from a non-internal sender is treated as a replay
             // and rejected before any dispatch. Internal packets (isFromUs)
@@ -2557,7 +2584,8 @@ ProcessMessage NexusModule::handleReceived(const meshtastic_MeshPacket &mp) {
             }
 
             // Authorization gate. Three outcomes:
-            //   (a) Internal packet       → always authorized (own serial/local cmd)
+            //   (a) Internal packet       → authorized (own serial/local cmd; by
+            //                              here on a Nexus channel or -local)
             //   (b) Nexus-channel packet  → authorized if REQ_SIG is OFF, OR
             //                              verifyTrustedSignature() hits a
             //                              trusted key (admin/secondary/master)
@@ -2849,9 +2877,7 @@ void NexusModule::interceptOutgoing(meshtastic_MeshPacket *p) {
             size_t emojiLen = p->decoded.payload.size - 7;
             memmove(p->decoded.payload.bytes, p->decoded.payload.bytes + 7, emojiLen);
             p->decoded.payload.size = emojiLen;
-            p->decoded.emoji = 1;
-            p->decoded.bitfield |= (1 << 0); // REACTION flag
-            p->decoded.has_bitfield = true;
+            p->decoded.emoji = 1; // the reaction marker; bitfield bit 0 is OK-to-MQTT, not a reaction flag
             LOG_INFO("Nexus: Emoji Mangle applied for text message");
         }
     }
@@ -2922,8 +2948,6 @@ int32_t NexusModule::runOnce() {
 
             if (pendingReply.is_reaction) {
                 reply->decoded.emoji = 1; // Mark as emoji reaction (🤖 trigger only)
-                reply->decoded.bitfield |= (1 << 0); // Reaction flag
-                reply->decoded.has_bitfield = true;
             }
 
             if (service) service->sendToMesh(reply);
@@ -3207,10 +3231,12 @@ int32_t NexusModule::runOnce() {
 
             // Determine Radio State and Params for diagnostic
             const char* rState = "UNK";
-            float curFreq = config.lora.override_frequency;
-            uint16_t curBw = config.lora.bandwidth;
+            // The radio's real link: the config fields are 0 when a modem preset is used.
+            float curFreq = 0, curBw = 0;
 
             if (RadioLibInterface::instance) {
+                curFreq = RadioLibInterface::instance->getFreq();
+                curBw = RadioLibInterface::instance->getBW();
                 if (RadioLibInterface::instance->isExternalRadioOwned()) rState = "LRS";
                 else if (RadioLibInterface::instance->isSending()) rState = "TX";
                 else if (RadioLibInterface::instance->isActivelyReceiving()) rState = "BUSY";
@@ -3218,7 +3244,7 @@ int32_t NexusModule::runOnce() {
             }
 
             char nBuf[NEXUS_MAX_REPLY];
-            snprintf(nBuf, sizeof(nBuf), "Noise (%s,R:%d)\n%.2fM/%uk\n%s\nAvg:%.1f Min:%d Max:%d",
+            snprintf(nBuf, sizeof(nBuf), "Noise (%s,R:%d)\n%.3fM/%.1fk\n%s\nAvg:%.1f Min:%d Max:%d",
                      rState, noise_retry_count, curFreq, curBw, rawList, avg, (int)minR, (int)maxR);
 
             if (freqscan_active) {
@@ -3390,6 +3416,19 @@ void NexusModule::runVoltageAutomations()
             match = (cur_mv <= rule.mv);
         }
 
+        if (match && is_hibernating && rule.action == NEXUS_VOLT_ACT_WAKE && volt_debounce_count[i] < 2) {
+            // While hibernating each check is a fresh wake from deep sleep followed by
+            // another deep sleep, so the count never reaches 3 across cycles. Take the
+            // two confirming readings now instead.
+            bool confirmed = true;
+            for (int k = 0; k < 2 && confirmed; k++) {
+                delay(200);
+                const uint16_t mv = getVoltageReadingMv(rule.channel);
+                confirmed = mv != 0 && (rule.direction == NEXUS_VOLT_DIR_HIGH ? mv >= rule.mv : mv <= rule.mv);
+            }
+            if (confirmed)
+                volt_debounce_count[i] = 2; // the increment below makes it 3
+        }
         if (match) {
             if (volt_debounce_count[i] < 3) {
                 volt_debounce_count[i]++;
@@ -3522,6 +3561,8 @@ void NexusModule::onRebroadcastPacket(const meshtastic_MeshPacket *rxp, meshtast
     if (!rxp || !txp)
         return;
 
+    noteRelayedText(rxp); // rxp is still decoded here; the duplicate will not be
+
     RadioInterface *rif = router ? router->getInterface() : nullptr;
     if (!rif)
         return;
@@ -3530,7 +3571,7 @@ void NexusModule::onRebroadcastPacket(const meshtastic_MeshPacket *rxp, meshtast
         // Multi-SF tiers are a same-carrier protocol system, not the frequency
         // split bridge. Meshtastic traffic uses the configured Meshtastic tier.
         const nexus::TierConfig *tier = multiSFTxTierForChannel(txp->channel);
-        if (tier && (tier->sf != rif->getSF() || tier->syncword != rif->getSyncWord()))
+        if (tier && (tier->sf != NexusTxHook::homeSf(rif) || tier->syncword != rif->getSyncWord()))
             NexusTxHook::setOverride(txp->id, tier->sf, tier->tx_power, tier->syncword);
         return;
     }
@@ -3543,9 +3584,9 @@ void NexusModule::onRebroadcastPacket(const meshtastic_MeshPacket *rxp, meshtast
         uint8_t rxSF = rif->getLastRxSF();
         if (rxSF == splitConfig.alt_sf) {
             // Arrived on Side Detector (Outside Mesh e.g. SF7) -> Downlink into house on Primary SF (e.g. SF6)
-            NexusTxHook::setOverride(txp->id, rif->getSF(), splitConfig.alt_tx_power);
+            NexusTxHook::setOverride(txp->id, NexusTxHook::homeSf(rif), splitConfig.alt_tx_power);
             LOG_DEBUG("Nexus SPLIT (ROOF_MSF): downlink 0x%08x to indoor tier (SF%u @ %d dBm)",
-                      txp->id, rif->getSF(), splitConfig.alt_tx_power);
+                      txp->id, NexusTxHook::homeSf(rif), splitConfig.alt_tx_power);
 
             // If MESH_RELAY flag is set, also queue a copy on the outside mesh (SF7 @ normal power)
             if ((splitConfig.flags & NEXUS_SPLIT_FLAG_MESH_RELAY) != 0 && router) {
@@ -3558,7 +3599,7 @@ void NexusModule::onRebroadcastPacket(const meshtastic_MeshPacket *rxp, meshtast
                     router->send(meshCopy);
                 }
             }
-        } else if (rxSF == rif->getSF()) {
+        } else if (rxSF == NexusTxHook::homeSf(rif)) {
             // Arrived on Main Detector (Inside Node e.g. SF6) -> Uplink out to outside mesh on Side SF (e.g. SF7)
             bool isInside = true;
             if ((splitConfig.flags & NEXUS_SPLIT_FLAG_USE_ZH_MASK) != 0) {
@@ -3573,7 +3614,7 @@ void NexusModule::onRebroadcastPacket(const meshtastic_MeshPacket *rxp, meshtast
                 if ((splitConfig.flags & NEXUS_SPLIT_FLAG_INDOOR_ECHO) != 0 && router) {
                     if (meshtastic_MeshPacket *echoCopy = packetPool.allocCopy(*txp)) {
                         echoCopy->id = generatePacketId();
-                        NexusTxHook::setOverride(echoCopy->id, rif->getSF(), splitConfig.alt_tx_power);
+                        NexusTxHook::setOverride(echoCopy->id, NexusTxHook::homeSf(rif), splitConfig.alt_tx_power);
                         router->send(echoCopy);
                     }
                 }
@@ -3614,6 +3655,68 @@ void NexusModule::onRebroadcastPacket(const meshtastic_MeshPacket *rxp, meshtast
     }
 }
 
+void NexusModule::noteTierRequest(const meshtastic_MeshPacket *p)
+{
+    if (!multiSFConfig.enabled || !p || p->rx_sf_tier == 0 || p->id == 0 ||
+        p->which_payload_variant != meshtastic_MeshPacket_decoded_tag)
+        return;
+    const bool wantsResponse = (p->decoded.want_response || p->want_ack) && isToUs(p); // response or ACK
+    const bool nexusCommand = p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP && p->decoded.payload.size >= 6 &&
+                              strncasecmp((const char *)p->decoded.payload.bytes, "/nexus", 6) == 0;
+    if (!wantsResponse && !nexusCommand)
+        return;
+    tierRequests[tierRequestNext] = {p->id, p->from, p->rx_sf_tier};
+    tierRequestNext = (uint8_t)((tierRequestNext + 1) % TIER_REQUEST_RING);
+}
+
+bool NexusModule::meshtasticTxForSf(uint8_t sf, uint8_t &syncword, int8_t &power) const
+{
+    syncword = 0; // 0 = leave the main syncword
+    power = 0x7F;
+    if (!multiSFConfig.enabled)
+        return true;
+    RadioInterface *rif = router ? router->getInterface() : nullptr;
+    if (sf == NexusTxHook::homeSf(rif) && nexus::tierCarriesProtocol(multiSFConfig.main_protocol, nexus::TIER_MESHTASTIC)) {
+        syncword = multiSFConfig.main_syncword;
+        power = multiSFConfig.main_tx_power;
+        return true;
+    }
+    for (uint8_t i = 0; i < multiSFConfig.side_count; ++i) {
+        const nexus::TierConfig &t = multiSFConfig.side[i];
+        if (t.enabled && t.sf == sf && nexus::tierCarriesProtocol(t.protocol, nexus::TIER_MESHTASTIC)) {
+            syncword = t.syncword;
+            power = t.tx_power;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool NexusModule::tierReplyTx(uint32_t requestId, uint32_t to, uint8_t &sf, uint8_t &syncword, int8_t &power) const
+{
+    if (!multiSFConfig.enabled || requestId == 0)
+        return false;
+    for (const TierRequest &r : tierRequests) {
+        if (r.id != requestId || r.sfTier == 0)
+            continue;
+        if (!isBroadcast(to) && to != r.from) // a reply goes to the requester, or to everyone for a broadcast command
+            continue;
+        sf = r.sfTier & 0x0F;
+        const uint8_t tier = r.sfTier >> 4;
+        if (tier == 0) {
+            syncword = multiSFConfig.main_syncword;
+            power = multiSFConfig.main_tx_power;
+        } else if (tier - 1 < multiSFConfig.side_count) {
+            syncword = multiSFConfig.side[tier - 1].syncword;
+            power = multiSFConfig.side[tier - 1].tx_power;
+        } else {
+            return false; // tiers changed since the request came in
+        }
+        return true;
+    }
+    return false;
+}
+
 void NexusModule::onClientSendPacket(meshtastic_MeshPacket *p)
 {
     if (!p)
@@ -3623,9 +3726,25 @@ void NexusModule::onClientSendPacket(meshtastic_MeshPacket *p)
     if (!rif)
         return;
 
+    // TEXTSF / TEXTCSF, or a reply already given its tier: keep that choice
+    if (NexusTxHook::isPinned(p->id))
+        return;
+
+    // A reply to a request heard on a TIER detector goes back on that tier
+    if (p->which_payload_variant == meshtastic_MeshPacket_decoded_tag) {
+        uint8_t sf = 0, sync = 0;
+        int8_t pwr = 0x7F;
+        const uint32_t requestId = p->decoded.request_id ? p->decoded.request_id : p->decoded.reply_id;
+        if (tierReplyTx(requestId, p->to, sf, sync, pwr)) {
+            NexusTxHook::setOverride(p->id, sf, pwr, sync, true);
+            LOG_DEBUG("Nexus TIER: reply 0x%08x to request 0x%08x on SF%u sw=0x%02x", p->id, requestId, sf, sync);
+            return;
+        }
+    }
+
     if (multiSFConfig.enabled) {
         const nexus::TierConfig *tier = multiSFTxTierForChannel(p->channel);
-        if (tier && (tier->sf != rif->getSF() || tier->syncword != rif->getSyncWord()))
+        if (tier && (tier->sf != NexusTxHook::homeSf(rif) || tier->syncword != rif->getSyncWord()))
             NexusTxHook::setOverride(p->id, tier->sf, tier->tx_power, tier->syncword);
         return;
     }
@@ -4926,9 +5045,7 @@ bool NexusModule::sendToPhone(uint32_t to, uint32_t ch, uint32_t replyId, const 
     p->channel = ch;
     if (replyId) p->decoded.reply_id = replyId;
     if (asReaction) {
-        p->decoded.emoji = 1;
-        p->decoded.bitfield |= (1 << 0);
-        p->decoded.has_bitfield = true;
+        p->decoded.emoji = 1; // bitfield bit 0 is OK-to-MQTT: Router sets it from config
     }
     if (src) {
         // Forward original signal metadata to the phone UI for trace_alert.
@@ -5530,7 +5647,7 @@ bool NexusModule::saveVault()
     }
     memset(v, 0, sizeof(NexusVault));
     memcpy(v->magic, "JenT", 4);
-    v->version = 75; // v75: jen_flood (MeshCore flood hop limits)
+    v->version = 77; // v77: sf_relay (per-SF relay role / mode). 76 is never written: see decodeVault()
     // - v69 was: split_config (dual-preset split-tier and APC)
     // - v68 was: volt_rules (4-voltage threshold power automation)
     // - v67 was: nexusVariantBits (generic variant-bitmask pool — station-g3 PA/LNA)
@@ -5685,6 +5802,9 @@ bool NexusModule::saveVault()
     v->jen_flood.max_unscoped = JenCoreRepeater::getFloodMaxUnscoped();
     v->jen_flood.max_advert = JenCoreRepeater::getFloodMaxAdvert();
 #endif
+    // v77: per-SF relay role / rebroadcast mode, saved values only (RAM tests are not persisted)
+    memcpy(v->sf_relay.role, ::nexus::sfRelayPolicy.savedRole, sizeof(v->sf_relay.role));
+    memcpy(v->sf_relay.mode, ::nexus::sfRelayPolicy.savedMode, sizeof(v->sf_relay.mode));
 
     // Nexus Ignores (v21)
     v->nexus_ignore_count = nexus_ignore_count;
@@ -5982,6 +6102,16 @@ bool NexusModule::loadVault()
             else
                 JenCoreRepeater::setFloodLimits(64, 64, 8); // MeshCore defaults
 #endif
+        }
+
+        // v77: per-SF relay role / rebroadcast mode. Older vaults have none; a value the commands cannot set
+        // (damaged file) falls back to the general setting for that SF.
+        for (uint8_t i = 0; i < ::nexus::SfRelayPolicy::COUNT; i++) {
+            const bool have = v->version >= 77;
+            ::nexus::sfRelayPolicy.savedRole[i] =
+                (have && ::nexus::SfRelayPolicy::validRole(v->sf_relay.role[i])) ? v->sf_relay.role[i] : ::nexus::SfRelayPolicy::UNSET;
+            ::nexus::sfRelayPolicy.savedMode[i] =
+                (have && ::nexus::SfRelayPolicy::validMode(v->sf_relay.mode[i])) ? v->sf_relay.mode[i] : ::nexus::SfRelayPolicy::UNSET;
         }
 
         nexus_ignore_count = (v->nexus_ignore_count <= 64) ? v->nexus_ignore_count : 64;

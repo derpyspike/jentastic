@@ -191,7 +191,11 @@ void TraceRouteModule::updateRoute(meshtastic_MeshPacket &p, meshtastic_RouteDis
         LOG_INFO("TracRoute conditions: isResponseFromTarget=%d, isRequestToUs=%d, containsTargetNode=%d, hasCompleteRoute=%d",
                  isResponseFromTarget, isRequestToUs, containsTargetNode, hasCompleteRoute);
 
-        if (isResponseFromTarget || isRequestToUs || (containsTargetNode && hasCompleteRoute)) {
+        // A /nexus TRACE reports only the reply to its own request, not another
+        // node's traceroute that happens to reach or pass us meanwhile.
+        const bool otherTrace = nexusTraceCallback && incoming.request_id != tracingRequestId;
+
+        if (!otherTrace && (isResponseFromTarget || isRequestToUs || (containsTargetNode && hasCompleteRoute))) {
             LOG_INFO("TracRoute result detected: isResponseFromTarget=%d, isRequestToUs=%d", isResponseFromTarget, isRequestToUs);
 
             LOG_INFO("SNR arrays - towards_count=%d, back_count=%d", r->snr_towards_count, r->snr_back_count);
@@ -643,6 +647,7 @@ bool TraceRouteModule::startTraceRoute(NodeNum node)
         p->to = node;
         p->decoded.portnum = meshtastic_PortNum_TRACEROUTE_APP;
         p->decoded.want_response = true;
+        tracingRequestId = p->id;
 
         // Use reliable delivery for traceroute requests (which will be copied to traceroute responses by setReplyTo)
         p->want_ack = true;
@@ -763,6 +768,7 @@ void TraceRouteModule::launch(NodeNum node)
         p->to = node;
         p->decoded.portnum = meshtastic_PortNum_TRACEROUTE_APP;
         p->decoded.want_response = true;
+        tracingRequestId = p->id;
 
         // Use reliable delivery for traceroute requests (which will be copied to traceroute responses by setReplyTo)
         p->want_ack = true;

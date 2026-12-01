@@ -227,6 +227,7 @@ class JenCoreCompanion
     // RX metadata for the packet currently being decoded (filled by handleFrame).
     float lastRxFreqErr = 0.0f;
     uint8_t lastRxCodingRate = 0;
+    uint8_t lastRxSfTier = 0; // MeshPacket.rx_sf_tier of the frame
     float lastRxSnr = 0.0f;
     int32_t lastRxRssi = 0;
     bool lastRxHasRssi = false;

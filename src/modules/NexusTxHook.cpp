@@ -5,6 +5,7 @@
 #include "Default.h"
 #include "configuration.h"
 #include "RadioLibInterface.h"
+#include "Throttle.h"
 
 NexusTxOverride NexusTxHook::overrides[MAX_OVERRIDES];
 NexusTxHook *nexusTxHook = nullptr;
@@ -25,7 +26,9 @@ static NexusTxOverride *findOrEvictSlot(NexusTxOverride *overrides, size_t count
             slot = &entry;
             break;
         }
-        if (!slot && !entry.inUse)
+        // A pinned override kept for retransmissions is reusable once those are long over
+        const bool stalePinned = entry.inUse && entry.pinned && !Throttle::isWithinTimespanMs(entry.setAt, NexusTxHook::PINNED_TTL_MS);
+        if (!slot && (!entry.inUse || stalePinned))
             slot = &entry;
     }
     if (!slot) {
@@ -38,7 +41,7 @@ static NexusTxOverride *findOrEvictSlot(NexusTxOverride *overrides, size_t count
     return slot;
 }
 
-void NexusTxHook::setOverride(PacketId id, uint8_t sf, int8_t power, uint8_t syncword)
+void NexusTxHook::setOverride(PacketId id, uint8_t sf, int8_t power, uint8_t syncword, bool pinned)
 {
     if (id == 0) return;
     NexusTxOverride *slot = findOrEvictSlot(overrides, MAX_OVERRIDES, id);
@@ -48,7 +51,25 @@ void NexusTxHook::setOverride(PacketId id, uint8_t sf, int8_t power, uint8_t syn
     slot->power = power;
     slot->syncword = syncword;
     slot->isFastPath = true;
+    slot->pinned = pinned;
     slot->setAt = millis();
+}
+
+uint8_t NexusTxHook::homeSf(RadioInterface *iface)
+{
+    if (nexusTxHook && (nexusTxHook->fastSwitched || nexusTxHook->fullSwitched))
+        return nexusTxHook->originalSf;
+    return iface ? iface->getSF() : 0;
+}
+
+bool NexusTxHook::isPinned(PacketId id)
+{
+    if (id == 0) return false;
+    for (const auto &entry : overrides) {
+        if (entry.inUse && entry.id == id)
+            return entry.pinned;
+    }
+    return false;
 }
 
 void NexusTxHook::setOverrideFull(PacketId id, uint8_t sf, uint16_t bw, uint8_t cr, float freq, int8_t power,
@@ -65,6 +86,7 @@ void NexusTxHook::setOverrideFull(PacketId id, uint8_t sf, uint16_t bw, uint8_t 
     slot->power = power;
     slot->syncword = syncword;
     slot->isFastPath = false;
+    slot->pinned = false;
     slot->setAt = millis();
 }
 
@@ -136,6 +158,11 @@ RadioTxHook::PreTxAction NexusTxHook::beforeTransmit(RadioInterface *iface, mesh
                     activeSwitchedId = p->id;
                     LOG_DEBUG("NexusTxHook: fast-path switch for 0x%08x -> SF%u, pwr=%d dBm, sw=0x%02x", p->id, entry.sf,
                               entry.power, entry.syncword);
+                } else if (entry.syncword != 0 && entry.syncword != originalSyncword) {
+                    // Another attempt after the channel was busy: the RX re-arm in between put the main syncword
+                    // back (every arm does), so without this the retry goes out on the tier SF with the main word.
+                    iface->setSyncWordLive(entry.syncword);
+                    syncSwitched = true;
                 }
                 return PRETX_SEND;
             } else {
@@ -143,6 +170,7 @@ RadioTxHook::PreTxAction NexusTxHook::beforeTransmit(RadioInterface *iface, mesh
                     originalLora = config.lora;
                     originalPrimaryChannel = channels.getPrimary();
                     originalPower = iface->getPower();
+                    originalSf = iface->getSF(); // homeSf() while the full path is switched
 
                     // Apply the FULL secondary preset (F1 fix, Jenny 2026-10-23): switch every
                     // modulation setting, not just the carrier. use_preset=false so the sf/bw/cr
@@ -232,5 +260,8 @@ void NexusTxHook::packetReleased(RadioInterface *iface, const meshtastic_MeshPac
         LOG_DEBUG("NexusTxHook: APC power restore to %d dBm", originalPower);
     }
 
-    clearOverride(p->id);
+    // A pinned want_ack packet comes back for retransmission under the same id: keep its SF for
+    // those (the slot frees itself after PINNED_TTL_MS)
+    if (!(p->want_ack && isPinned(p->id)))
+        clearOverride(p->id);
 }

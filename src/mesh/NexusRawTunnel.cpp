@@ -84,6 +84,7 @@ void sendChunk(Type type, const uint8_t *data, size_t len, uint8_t seq, uint8_t 
     p->rx_snr = snr;
     p->rx_frequency_error = freqErr;
     p->rx_coding_rate = codingRate;
+    p->rx_sf_tier = RadioLibInterface::instance ? RadioLibInterface::instance->lastRxSfTier : 0;
 
     uint8_t *out = p->encrypted.bytes;
     memcpy(out, MAGIC, sizeof(MAGIC));

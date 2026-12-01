@@ -12,6 +12,7 @@
 
 #include "MeshTypes.h" // before TestUtil.h: provides NodeNum etc.
 #include "TestUtil.h"
+#include "mesh/NexusSfRelay.h"
 #include "UptimeClock.h"
 #include <unity.h>
 
@@ -94,6 +95,7 @@ class NextHopRouterTestShim : public NextHopRouter
 {
   public:
     using FloodingRouter::perhapsCancelDupe;
+    using FloodingRouter::roleAllowsCancelingDupe;
     using NextHopRouter::clearRouteHealth;
     using NextHopRouter::findRouteHealth;
     using NextHopRouter::getNextHop;
@@ -104,6 +106,7 @@ class NextHopRouterTestShim : public NextHopRouter
     using NextHopRouter::noteRouteSuccess;
     using NextHopRouter::perhapsRebroadcast;
     using NextHopRouter::relayOpaquePacket;
+    using PacketHistory::wasSeenRecently;
     using Router::shouldDecrementHopLimit; // protected in Router
 
     PendingPacket *trackForTest(const meshtastic_MeshPacket &packet, uint8_t totalAttempts)
@@ -932,6 +935,23 @@ void test_clientBase_distant_favorite_keeps_cancel(void)
     TEST_ASSERT_EQUAL_UINT32(0, radio->clampCount);
 }
 
+void test_clientBase_stale_favorite_neighbor_keeps_cancel(void)
+{
+    // Nexus BASEFILL: hops_away == 0 outlives the neighbor. A favorite not heard for longer than
+    // NEXTHOP_NEIGHBOR_FRESH_SECS may have moved away, and counting it would make the base relay
+    // every broadcast late for good. Regression guarded: the freshness check dropped from the scan.
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    mockNodeDB->addNode(kFavoriteNeighbor, 0, true, NEXTHOP_NEIGHBOR_FRESH_SECS + 60,
+                        meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
+    DupeQueueRadioInterface *radio = installDupeQueueIface();
+
+    meshtastic_MeshPacket dupe = makeDupeHeardFrom(kOutdoorRelay);
+    shim->perhapsCancelDupe(&dupe);
+
+    TEST_ASSERT_EQUAL_UINT32_MESSAGE(1, radio->cancelCount, "a stale favorite must not hold the base in fill-in");
+    TEST_ASSERT_EQUAL_UINT32(0, radio->clampCount);
+}
+
 void test_clientBase_self_favorite_keeps_cancel(void)
 {
     config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
@@ -1408,6 +1428,71 @@ void test_event_mode_hop_behavior(void)
 }
 #endif
 
+// A frame that fails to decode but carries the (from, id) of a packet we already received intact is a damaged
+// copy (corrupted past the CRC, or truncated by a relay), not another network's traffic. Relaying it as opaque
+// put a second copy on air, with a fresh valid CRC, so the mesh took it as clean (seen in the field: 457 of 3408
+// packets had such a copy). Traffic we never decoded must still be relayed as before.
+void test_opaque_relay_skips_damaged_copy_of_intact_packet(void)
+{
+    MockRadioInterface *mockIface = installMockIface();
+    meshtastic_MeshPacket intact = makeRebroadcastCandidate(NODENUM_BROADCAST);
+    intact.id = 0x0DA3A6E1;
+    shim->wasSeenRecently(&intact, true); // the intact copy went through PacketHistory
+
+    meshtastic_MeshPacket damaged = intact; // same header, payload that did not decode
+    const int before = mockIface->sendCount;
+    TEST_ASSERT_FALSE(shim->relayOpaquePacket(&damaged));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(before, mockIface->sendCount, "a damaged copy of an intact packet must not be relayed");
+
+    meshtastic_MeshPacket foreign = makeRebroadcastCandidate(NODENUM_BROADCAST);
+    foreign.id = 0x0DA3A6E2; // never decoded here: another network's packet
+    TEST_ASSERT_TRUE(shim->relayOpaquePacket(&foreign));
+    TEST_ASSERT_EQUAL_INT(before + 1, mockIface->sendCount);
+}
+
+// SETROLESF / SETREBROADCASTSF: another node's packet is relayed with the role / mode of the SF it was received on
+// (rx_sf_tier), everything else with config.device's. Guarded: the override ignored (MUTE on SF7 still relaying),
+// applied to the wrong SF (SF6 muted too), or applied to our own packets.
+void test_sfRelay_roleAndModeFollowTheReceivedSf(void)
+{
+    MockRadioInterface *mockIface = installMockIface();
+    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT;
+    nexus::sfRelayPolicy.clear();
+    nexus::sfRelayPolicy.setRole(7, meshtastic_Config_DeviceConfig_Role_CLIENT_MUTE, true);
+
+    meshtastic_MeshPacket onSf7 = makeRebroadcastCandidate(NODENUM_BROADCAST);
+    onSf7.id = 0x05F70001;
+    onSf7.rx_sf_tier = 7; // SF7, tier 0
+    int before = mockIface->sendCount;
+    TEST_ASSERT_FALSE(shim->perhapsRebroadcast(&onSf7));
+    TEST_ASSERT_EQUAL_INT_MESSAGE(before, mockIface->sendCount, "MUTE on SF7 must not relay an SF7 packet");
+
+    meshtastic_MeshPacket onSf6 = makeRebroadcastCandidate(NODENUM_BROADCAST);
+    onSf6.id = 0x05F60001;
+    onSf6.rx_sf_tier = 6;
+    TEST_ASSERT_TRUE(shim->perhapsRebroadcast(&onSf6));
+    TEST_ASSERT_EQUAL_INT(before + 1, mockIface->sendCount);
+
+    // ROUTER on SF7 never cancels its relay for a dupe; the general CLIENT role does
+    nexus::sfRelayPolicy.setRole(7, meshtastic_Config_DeviceConfig_Role_ROUTER, true);
+    TEST_ASSERT_FALSE(shim->roleAllowsCancelingDupe(&onSf7));
+    TEST_ASSERT_TRUE(shim->roleAllowsCancelingDupe(&onSf6));
+
+    // Our own packets keep the general role whatever SF they carry
+    meshtastic_MeshPacket ours = onSf7;
+    ours.from = kLocalNode;
+    TEST_ASSERT_EQUAL(meshtastic_Config_DeviceConfig_Role_CLIENT, nexus::relayRoleFor(&ours));
+
+    // Mode NONE on SF7 stops SF7 relays too
+    nexus::sfRelayPolicy.clear();
+    nexus::sfRelayPolicy.setMode(7, meshtastic_Config_DeviceConfig_RebroadcastMode_NONE, true);
+    onSf7.id = 0x05F70002;
+    before = mockIface->sendCount;
+    TEST_ASSERT_FALSE(shim->perhapsRebroadcast(&onSf7));
+    TEST_ASSERT_EQUAL_INT(before, mockIface->sendCount);
+    nexus::sfRelayPolicy.clear();
+}
+
 // ===========================================================================
 // Group 6 - perhapsCancelDupe transport gating for ROUTER_LATE and CLIENT_BASE
 //
@@ -1593,6 +1678,9 @@ void setup()
     RUN_TEST(test_clientBase_one_of_two_favorites_relayed_fills_in_reversed);
     RUN_TEST(test_clientBase_ambiguous_favorite_byte_fills_in);
     RUN_TEST(test_clientBase_distant_favorite_keeps_cancel);
+    RUN_TEST(test_clientBase_stale_favorite_neighbor_keeps_cancel);
+    RUN_TEST(test_opaque_relay_skips_damaged_copy_of_intact_packet);
+    RUN_TEST(test_sfRelay_roleAndModeFollowTheReceivedSf);
     RUN_TEST(test_clientBase_self_favorite_keeps_cancel);
     RUN_TEST(test_clientBase_direct_message_keeps_cancel);
     RUN_TEST(test_client_role_ignores_favorite_neighbor);

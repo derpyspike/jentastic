@@ -60,6 +60,18 @@ static constexpr uint64_t FEATURE_LATEBASE                     = (1ULL << 3);
 //                                         from the app. Upstream apps ignore the
 //                                         encrypted variant. Off by default.
 static constexpr uint64_t FEATURE_RAW_TUNNEL_TO_PHONE          = (1ULL << 4);
+//   bit5  BASEFILL                      — CLIENT_BASE with a favorited direct neighbor
+//                                         heard in the last NEXTHOP_NEIGHBOR_FRESH_SECS
+//                                         relays a broadcast late instead of canceling it
+//                                         when the duplicate came from another relayer
+//                                         (upstream #12180). Off (default) = cancel.
+static constexpr uint64_t FEATURE_BASEFILL                     = (1ULL << 5);
+//   bit6  BASEEARLY                     — CLIENT_BASE relays a favorite's packet it heard
+//                                         straight from the favorite in the router window,
+//                                         and keeps it there on a duplicate (upstream
+//                                         #12401). TIMING ROUTER/CLIENT still win.
+//                                         Off (default) = client window.
+static constexpr uint64_t FEATURE_BASEEARLY                    = (1ULL << 6);
 
 // Nexus v67 nexusVariantBits carve-out. Each variant that needs persisted
 // state gets its own bit range from this 64-bit field. Layout is append-only:
@@ -486,6 +498,35 @@ public:
 
     bool client_always = false;
     bool base_texts = false;
+    // BASETEXTS: the duplicate that would cancel our relay arrives still
+    // encrypted, so its port is unknown. Text packets are noted here when we
+    // queue their relay (decoded) and looked up by (from, id) on the duplicate.
+    static constexpr uint8_t RELAYED_TEXT_RING = 16;
+    struct RelayedText {
+        uint32_t from;
+        uint32_t id;
+    };
+    RelayedText relayedTexts[RELAYED_TEXT_RING] = {};
+    uint8_t relayedTextNext = 0;
+    void noteRelayedText(const meshtastic_MeshPacket *p)
+    {
+        if (!base_texts || p->which_payload_variant != meshtastic_MeshPacket_decoded_tag ||
+            p->decoded.portnum != meshtastic_PortNum_TEXT_MESSAGE_APP)
+            return;
+        relayedTexts[relayedTextNext] = {p->from, p->id};
+        relayedTextNext = (uint8_t)((relayedTextNext + 1) % RELAYED_TEXT_RING);
+    }
+    bool isBaseText(const meshtastic_MeshPacket *p) const
+    {
+        if (!base_texts)
+            return false;
+        if (p->which_payload_variant == meshtastic_MeshPacket_decoded_tag)
+            return p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP;
+        for (const RelayedText &t : relayedTexts)
+            if (t.id != 0 && t.id == p->id && t.from == p->from)
+                return true;
+        return false;
+    }
 
     // Internal state
     uint8_t R_S_mode = 0;
@@ -689,6 +730,12 @@ public:
             uint8_t max_advert;           // MeshCore flood_max_advert (default 8)
             uint8_t reserved;
         } jen_flood;                      // v75: MeshCore flood hop limits
+        // v77 (v76 skipped, see decodeVault): role / rebroadcast mode per SF for relays (SETROLESF,
+        // SETREBROADCASTSF). Index 0 = SF5 .. 7 = SF12; 0xFF = use the general role / mode.
+        struct __attribute__((packed)) NexusSfRelaySaved {
+            uint8_t role[8];
+            uint8_t mode[8];
+        } sf_relay;
         uint32_t crc32;
     };
 
@@ -857,6 +904,25 @@ public:
     }
     void onRebroadcastPacket(const meshtastic_MeshPacket *rxp, meshtastic_MeshPacket *txp);
     void onClientSendPacket(meshtastic_MeshPacket *p);
+
+    // TIER same-tier replies: /nexus commands and requests that want a response (traceroute),
+    // received while TIER is on, are remembered with the tier they came in on; the reply
+    // (matched by reply_id / request_id) is sent on that tier's SF, syncword and power.
+    static constexpr uint8_t TIER_REQUEST_RING = 16;
+    struct TierRequest {
+        uint32_t id;
+        uint32_t from;
+        uint8_t sfTier; // MeshPacket.rx_sf_tier
+    };
+    TierRequest tierRequests[TIER_REQUEST_RING] = {};
+    uint8_t tierRequestNext = 0;
+    void noteTierRequest(const meshtastic_MeshPacket *p);
+    /// TX settings that make a packet sent at `sf` heard by Meshtastic nodes on it: with TIER on, the syncword and
+    /// power of the Meshtastic tier on that SF (main or side). False if no Meshtastic tier listens there (sent with
+    /// the main syncword); without TIER always true with the main syncword.
+    bool meshtasticTxForSf(uint8_t sf, uint8_t &syncword, int8_t &power) const;
+    /// TX settings for a reply to request `requestId` from `to`; false if it was not recorded
+    bool tierReplyTx(uint32_t requestId, uint32_t to, uint8_t &sf, uint8_t &syncword, int8_t &power) const;
 
     // Zero-Hop System (v22)
     uint8_t zero_hop_config = 0; // Bit 0: EN, Bit 1: TELE, Bit 2: POS, Bit 3: AUTO_ROUTER, Bit 4: AUTO_CLIENT
@@ -1104,6 +1170,12 @@ public:
 
 private:
     void handleNexusCommand(const meshtastic_MeshPacket &mp, const char *cmd, bool isBroadcast, uint32_t replyId, bool toPhoneOnly = false, int redirect_depth = 0);
+    void dispatchNexusCommand(const meshtastic_MeshPacket &mp, const char *cmd, bool isBroadcast, uint32_t replyId, bool toPhoneOnly,
+                              int redirect_depth, bool isDM);
+    void finishNexusCommandReply(const meshtastic_MeshPacket &mp, const char *cmd, uint32_t replyId, bool toPhoneOnly, bool isDM,
+                                 unsigned pagingGenerationBefore);
+    // Set by a command arm whose reply was already sent another way.
+    bool replySuppressed = false;
     int onInputEvent(const InputEvent *event);
     void updateSigint(const meshtastic_MeshPacket &mp);
     int nexus_base64_decode(unsigned char *out, size_t out_len, size_t *out_written, const char *in);
@@ -1458,6 +1530,20 @@ extern bool getNexusEnvironmentTelemetry(meshtastic_Telemetry *m);
 extern bool getNexusDeviceTelemetry(meshtastic_Telemetry *m);
 
 extern NexusModule *nexusModule;
+
+/// True when a FEATURE_* bit is set. Native unit tests run without a NexusModule and get the upstream behaviour,
+/// so upstream's suites keep covering the gated code; firmware always has the module, so its default is the bit's.
+inline bool nexusFeatureOn(uint64_t bit)
+{
+    if (!nexusModule) {
+#ifdef PIO_UNIT_TESTING
+        return true;
+#else
+        return false;
+#endif
+    }
+    return (nexusModule->getNexusFeaturesHex() & bit) != 0;
+}
 
 // v64: per-subsystem freeze flags (RAM-only mirrors of vault->freeze_flags bits).
 // Each flag gates a different /prefs/*.proto writer:

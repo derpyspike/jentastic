@@ -18,6 +18,7 @@
 #include "NexusRawTunnel.h"
 #include "NodeDB.h"
 #include "RadioInterface.h"
+#include "RadioLibInterface.h"
 #include "Router.h"
 #include "Throttle.h"
 #include "TypeConversions.h"
@@ -742,6 +743,7 @@ void JenCoreCompanion::handleFrame(const uint8_t *raw, size_t len, float snr, in
     nexus::rawtunnel::forward(nexus::rawtunnel::MESHCORE, raw, len, rssi, snr, freqErr, codingRate);
     lastRxFreqErr = freqErr;
     lastRxCodingRate = codingRate;
+    lastRxSfTier = RadioLibInterface::instance ? RadioLibInterface::instance->lastRxSfTier : 0;
     lastRxSnr = snr;
     lastRxRssi = rssi;
     lastRxHasRssi = true;
@@ -877,6 +879,7 @@ void JenCoreCompanion::handleGroupText(const uint8_t *raw, size_t len, const Jen
         p->rx_rssi = rssi;
         p->rx_frequency_error = lastRxFreqErr;
         p->rx_coding_rate = lastRxCodingRate;
+        p->rx_sf_tier = lastRxSfTier;
         nexus::jen_core_meta::apply(*p, lastFrameFlags, lastFrameRelayNode, lastFramePath, lastFramePathLen);
 
         LOG_INFO("JenCore group text ch=%u ts=%u len=%u", (unsigned)i, timestamp, (unsigned)p->decoded.payload.size);
@@ -1048,6 +1051,7 @@ void JenCoreCompanion::injectDirectText(const JenCoreContact &c, const char *tex
     p->rx_rssi = rssi;
     p->rx_frequency_error = lastRxFreqErr;
     p->rx_coding_rate = lastRxCodingRate;
+    p->rx_sf_tier = lastRxSfTier;
     nexus::jen_core_meta::apply(*p, lastFrameFlags, lastFrameRelayNode, lastFramePath, lastFramePathLen);
     router->enqueueReceivedMessage(p);
 }
@@ -1126,6 +1130,7 @@ void JenCoreCompanion::reportDelivery(uint32_t fromNum, uint32_t packetId, mesht
         p->rx_rssi = lastRxRssi;
         p->rx_frequency_error = lastRxFreqErr;
         p->rx_coding_rate = lastRxCodingRate;
+        p->rx_sf_tier = lastRxSfTier;
         nexus::jen_core_meta::apply(*p, lastFrameFlags, lastFrameRelayNode, lastFramePath, lastFramePathLen);
     }
     hopFields(withMeta ? lastFrameHops : 0, &p->hop_start, &p->hop_limit);

@@ -12,9 +12,11 @@
 //   - packetHopInfo()/pathHopLimit() report the JC hop count against the
 //     64-byte wire budget (64/32/21 for 1/2/3-byte hashes), not Meshtastic's
 //     7-hop hop_start field;
-//   - the fields survive a FromRadio encode/decode round-trip;
+//   - the fields, and rx_sf_tier (SF low nibble, tier high nibble), survive a
+//     FromRadio encode/decode round-trip;
 //   - a max payload + max signature + full jc_path still encodes inside the
-//     512-byte FromRadio budget.
+//     512-byte FromRadio budget, and every field at its maximum (rx_sf_tier
+//     included) stays within the declared MeshPacket size.
 //
 // The regression guarded: truncating the head instead of the tail loses the
 // relay the client wants to display, and a half hash makes the path unusable.
@@ -235,6 +237,7 @@ static void test_fromradio_roundtrip(void)
     // Nexus diagnostics must survive the same encode as the ordinary Meshtastic fields.
     p.rx_frequency_error = -123.0f;
     p.rx_coding_rate = 3;
+    p.rx_sf_tier = 0x2B; // SF11, tier 2
     apply(p, packFlags(true, true, true, 0, 0x05, 3, 2), 0x4DAB, path, sizeof(path));
 
     meshtastic_FromRadio in = meshtastic_FromRadio_init_zero;
@@ -253,6 +256,9 @@ static void test_fromradio_roundtrip(void)
     TEST_ASSERT_EQUAL_UINT8_ARRAY(p.jc_path.bytes, out.packet.jc_path.bytes, p.jc_path.size);
     TEST_ASSERT_EQUAL_FLOAT(-123.0f, out.packet.rx_frequency_error);
     TEST_ASSERT_EQUAL_UINT8(3, out.packet.rx_coding_rate);
+    TEST_ASSERT_EQUAL_HEX8(0x2B, out.packet.rx_sf_tier);
+    TEST_ASSERT_EQUAL_UINT8(11, out.packet.rx_sf_tier & 0x0F);
+    TEST_ASSERT_EQUAL_UINT8(2, out.packet.rx_sf_tier >> 4);
 }
 
 static void test_declared_meshpacket_size_bounds_all_fields(void)
@@ -301,6 +307,7 @@ static void test_declared_meshpacket_size_bounds_all_fields(void)
     p.ack_proof_status = _meshtastic_MeshPacket_AckProofStatus_MAX;
     p.rx_frequency_error = 1.0f;
     p.rx_coding_rate = 0xFF;
+    p.rx_sf_tier = 0xFF; // 2-byte varint: its worst case, paid for by jc_path 24 -> 20
     p.jc_flags = 0xFFFF;
     p.jc_relay_node = 0xFFFF;
     p.jc_path.size = sizeof(p.jc_path.bytes);

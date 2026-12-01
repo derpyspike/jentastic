@@ -296,6 +296,9 @@ class RadioInterface
     /** Returns true if we should rebroadcast early like a ROUTER */
     [[nodiscard]] bool shouldRebroadcastEarlyLikeRouter(meshtastic_MeshPacket *p);
 
+    /// CLIENT_BASE relaying a favorite's packet heard straight from it (Nexus BASEEARLY): its early slot survives a duplicate
+    [[nodiscard]] bool baseRelaysFavoriteEarly(const meshtastic_MeshPacket *p);
+
     /** The delay to use when we want to flood a message. Use a weighted scale based on SNR */
     [[nodiscard]] uint32_t getTxDelayMsecWeighted(meshtastic_MeshPacket *p);
 
@@ -391,6 +394,21 @@ class RadioInterface
      * On multi-SF hardware (LR2021), reports the actual detector SF that received the packet.
      */
     [[nodiscard]] virtual uint8_t getLastRxSF() { return sf; }
+
+    /// Nexus: SF of the given RX detector (0 = main); radios without side detectors use the config SF.
+    [[nodiscard]] virtual uint8_t sfForRxDetector(uint8_t detector)
+    {
+        (void)detector;
+        return sf;
+    }
+    /// Nexus: detector that received the last packet (0 = main; only LR2021 has side detectors).
+    [[nodiscard]] virtual uint8_t lastRxDetectorIndex() const { return 0; }
+    /// Nexus: MeshPacket.rx_sf_tier for a packet received on `detector`: SF | tier << 4.
+    /// The tier is the detector index while TIER is on, else 0; never 0 overall.
+    [[nodiscard]] uint8_t rxSfTierFor(uint8_t detector);
+    /// rx_sf_tier of the packet being received now, for packets built from it outside the
+    /// normal RX path (JenCore, raw tunnel).
+    uint8_t lastRxSfTier = 0;
 
     /// Nexus/JenCore: last packet's frequency error (Hz) and raw LoRa header CR (1..7).
     /// 0 when the driver cannot report it. Populated for packets injected into the

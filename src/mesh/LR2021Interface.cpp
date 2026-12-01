@@ -72,8 +72,6 @@ bool LR2021Interface::configureSideDetectors(const uint8_t *sfs, uint8_t num, co
     // the main SF to force the clear.
     if (num == 0) {
         int16_t err = lora.setSpreadingFactor(sf);
-        if (err == RADIOLIB_ERR_NONE)
-            applyDcdcWorkaround();
         return err == RADIOLIB_ERR_NONE;
     }
     if (num > MAX_SF_TABLE) {
@@ -181,7 +179,6 @@ void LR2021Interface::clearMultiSFTiers()
     clearSideDetectors();
     // main syncword: effectiveMainSyncword() now follows the normal member.
     lora.setSyncWord(syncWord);
-    applyDcdcWorkaround();
 }
 
 // Nexus-28005 (2026-09-12): /nexus LR2021_SF <list> handler.

@@ -94,6 +94,8 @@ template <class T> class LR20x0Interface : public RadioLibInterface
     virtual int16_t setOutputPowerLive(int8_t powerDb) override;
     virtual int16_t setSpreadingFactorLive(uint8_t targetSf, int8_t targetPwr = 0x7F) override;
     virtual uint8_t getLastRxSF() override;
+    virtual uint8_t sfForRxDetector(uint8_t detector) override;
+    virtual uint8_t lastRxDetectorIndex() const override { return lastRxDetector; }
     virtual float getLastRxFrequencyError() override;
     virtual uint8_t getLastRxCodingRate() override;
     virtual int16_t setSyncWordLive(uint8_t syncword) override;

@@ -158,11 +158,9 @@ static inline int get_max_num_nodes()
 #elif defined(NRF52840_XXAA)
 // Keyed on the NRF52840_XXAA build flag, not ARCH_NRF52: the latter (from
 // architecture.h via configuration.h) isn't defined this early in every include
-// chain. Backed by the raw-flash ring below LittleFS - see WarmNodeStore.h.
-// 100 (was 200): the RAM cache is 40 B/entry calloc'd from the ~115 KB heap
-// arena, which 2.8.0 field reports showed at 99% use; 120 hot + 100 warm
-// identities still covers meshes well past the hot cap.
-#define WARM_NODE_COUNT 100
+// chain. Nexus: off. Its raw-flash ring (0xEA000-0xED000) is given to the app
+// (now up to 0xEC000) and the Oxi Backup page at 0xEC000 (src/mesh/OxiBackupStore.h).
+#define WARM_NODE_COUNT 0
 #elif defined(ARCH_RP2040)
 // Class-deviant on purpose: bounded so the warm.dat write fits the 8s watchdog (#10746),
 // not by RAM (RP2040 264 KB / RP2350 520 KB could hold more).

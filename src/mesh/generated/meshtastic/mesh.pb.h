@@ -1294,7 +1294,7 @@ typedef struct _meshtastic_MqttClientProxyMessage {
 
 typedef PB_BYTES_ARRAY_T(256) meshtastic_MeshPacket_encrypted_t;
 typedef PB_BYTES_ARRAY_T(32) meshtastic_MeshPacket_public_key_t;
-typedef PB_BYTES_ARRAY_T(24) meshtastic_MeshPacket_jc_path_t;
+typedef PB_BYTES_ARRAY_T(20) meshtastic_MeshPacket_jc_path_t;
 /* A packet envelope sent/received over the mesh
  only payload_variant is sent in the payload portion of the LORA packet.
  The other fields are either not sent at all, or sent in the special 16 byte LORA header. */
@@ -1441,9 +1441,15 @@ typedef struct _meshtastic_MeshPacket {
     uint16_t jc_flags;
     /* Low 16 bits of the last repeater's NodeNum, 0 when unresolved. */
     uint16_t jc_relay_node;
-    /* Tail of the JenCore path (public-key prefixes), at most 24 bytes and
+    /* Tail of the JenCore path (public-key prefixes), at most 20 bytes and
  always whole hashes; jc_flags.path_truncated says whether the head was cut. */
     meshtastic_MeshPacket_jc_path_t jc_path;
+    /* Nexus-only, sent to the phone but never over LoRa: how a LoRa packet was received.
+ Low nibble: spreading factor (5-12). High nibble: TIER index (0 = main, 1-3 = side
+ detector). With TIER off, or on a radio without TIER, the tier is 0 and the SF is the
+ LoRa config's, so every LoRa-received packet carries it. Zero = not received over LoRa.
+ Budget: its 4 bytes (2-byte tag + 2-byte varint) came from jc_path 24 -> 20. */
+    uint8_t rx_sf_tier;
 } meshtastic_MeshPacket;
 
 /* The bluetooth to device link:
@@ -2439,6 +2445,7 @@ extern "C" {
 #define meshtastic_MeshPacket_jc_flags_tag  65
 #define meshtastic_MeshPacket_jc_relay_node_tag  66
 #define meshtastic_MeshPacket_jc_path_tag  67
+#define meshtastic_MeshPacket_rx_sf_tier_tag  68
 #define meshtastic_NodeInfo_num_tag              1
 #define meshtastic_NodeInfo_user_tag             2
 #define meshtastic_NodeInfo_position_tag         3
@@ -2773,7 +2780,8 @@ X(a, STATIC,   SINGULAR, FLOAT,    rx_frequency_error,  63) \
 X(a, STATIC,   SINGULAR, UINT32,   rx_coding_rate,      64) \
 X(a, STATIC,   SINGULAR, UINT32,   jc_flags,          65) \
 X(a, STATIC,   SINGULAR, UINT32,   jc_relay_node,     66) \
-X(a, STATIC,   SINGULAR, BYTES,    jc_path,           67)
+X(a, STATIC,   SINGULAR, BYTES,    jc_path,           67) \
+X(a, STATIC,   SINGULAR, UINT32,   rx_sf_tier,        68)
 #define meshtastic_MeshPacket_CALLBACK NULL
 #define meshtastic_MeshPacket_DEFAULT NULL
 #define meshtastic_MeshPacket_payload_variant_decoded_MSGTYPE meshtastic_Data

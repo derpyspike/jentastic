@@ -89,6 +89,7 @@ meshtastic_MeshPacket *MeshModule::allocAckNak(meshtastic_Routing_Error err, Nod
         p->rx_snr = relaySource->rx_snr;
         p->rx_frequency_error = relaySource->rx_frequency_error;
         p->rx_coding_rate = relaySource->rx_coding_rate;
+        p->rx_sf_tier = relaySource->rx_sf_tier;
         // The transport the copy was heard on decides in ReliableRouter::sniffReceived() whether the ack
         // ends the LoRa retries.
         p->transport_mechanism = relaySource->transport_mechanism;

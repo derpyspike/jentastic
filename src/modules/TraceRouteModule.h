@@ -44,6 +44,8 @@ class TraceRouteModule : public ProtobufModule<meshtastic_RouteDiscovery>,
     // Nexus: Callback for Shadow CLI trace results
     typedef void (*NexusTraceCallback)(const String &result, int8_t rssi, float freqErr, uint32_t channel);
     void setNexusTraceCallback(NexusTraceCallback cb) { nexusTraceCallback = cb; }
+    /// Id of the request the last startTraceRoute() sent (TRACESF pins its SF on it)
+    uint32_t getTracingRequestId() const { return tracingRequestId; }
 
   protected:
     bool handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshtastic_RouteDiscovery *r) override;
@@ -79,6 +81,7 @@ class TraceRouteModule : public ProtobufModule<meshtastic_RouteDiscovery>,
     void printRoute(meshtastic_RouteDiscovery *r, uint32_t origin, uint32_t dest, bool isTowardsDestination);
 
     NexusTraceCallback nexusTraceCallback = nullptr;
+    uint32_t tracingRequestId = 0; // id of our request; a Nexus trace only accepts its reply
     int8_t lastRxRssi = 0;
     float lastRxFreqErr = 0.0f;
     uint32_t lastRxChannel = 0;

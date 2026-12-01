@@ -1,4 +1,5 @@
 #include "FloodingRouter.h"
+#include "NexusSfRelay.h"
 #include "MeshTypes.h"
 #include "NodeDB.h"
 #include "configuration.h"
@@ -100,7 +101,7 @@ bool FloodingRouter::perhapsHandleUpgradedPacket(const meshtastic_MeshPacket *p)
         return true;
 
     // isRebroadcaster() is duplicated in perhapsRebroadcast(), but this avoids confusing log messages
-    if (isRebroadcaster() && iface && p->hop_limit > 0) {
+    if (nexus::relaysPacket(p) && iface && p->hop_limit > 0) { // role / mode by the SF it came in on
         // Verify the replacement before deleting the valid lower-hop copy waiting in the TX queue.
         // This is intentionally redundant with ReliableRouter's ingress gate: it keeps this helper
         // safe if another caller is introduced later.
@@ -172,21 +173,20 @@ bool FloodingRouter::roleAllowsCancelingDupe(const meshtastic_MeshPacket *p)
             return false; // Force router behavior for IDR nodes
         }
 
-        if (meshtastic::nexusModule->base_texts && 
-            p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP) {
+        if (meshtastic::nexusModule->isBaseText(p)) {
             return false; // Force router behavior for TEXT messages only
         }
     }
 #endif
 
-    if (config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER ||
-        config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE) {
+    if (nexus::relayRoleFor(p) == meshtastic_Config_DeviceConfig_Role_ROUTER ||
+        nexus::relayRoleFor(p) == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE) {
         // ROUTER, ROUTER_LATE should never cancel relaying a packet (i.e. we should always rebroadcast),
         // even if we've heard another station rebroadcast it already.
         return false;
     }
 
-    if (config.device.role == meshtastic_Config_DeviceConfig_Role_CLIENT_BASE) {
+    if (nexus::relayRoleFor(p) == meshtastic_Config_DeviceConfig_Role_CLIENT_BASE) {
         // CLIENT_BASE: if the packet is from or to a favorited node,
         // we should act like a ROUTER and should never cancel a rebroadcast (i.e. we should always rebroadcast),
         // even if we've heard another station rebroadcast it already.
@@ -217,7 +217,7 @@ void FloodingRouter::perhapsCancelDupe(const meshtastic_MeshPacket *p)
                 txRelayCanceled++;
         }
     }
-    if (config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE && iface) {
+    if (nexus::relayRoleFor(p) == meshtastic_Config_DeviceConfig_Role_ROUTER_LATE && iface) {
         iface->clampToLateRebroadcastWindow(getFrom(p), p->id);
     }
 #if HAS_NEXUS
@@ -228,7 +228,7 @@ void FloodingRouter::perhapsCancelDupe(const meshtastic_MeshPacket *p)
     // the upstream behavior on demand (default OFF = current JT behavior).
     if (meshtastic::nexusModule &&
         (meshtastic::nexusModule->getNexusFeaturesHex() & meshtastic::FEATURE_LATEBASE) &&
-        config.device.role == meshtastic_Config_DeviceConfig_Role_CLIENT_BASE && iface && nodeDB &&
+        nexus::relayRoleFor(p) == meshtastic_Config_DeviceConfig_Role_CLIENT_BASE && iface && nodeDB &&
         nodeDB->isFromOrToFavoritedNode(*p)) {
         iface->clampToLateRebroadcastWindow(getFrom(p), p->id);
     }
@@ -237,13 +237,18 @@ void FloodingRouter::perhapsCancelDupe(const meshtastic_MeshPacket *p)
 
 bool FloodingRouter::favoriteMayHaveMissedBroadcast(const meshtastic_MeshPacket *p)
 {
-    if (config.device.role != meshtastic_Config_DeviceConfig_Role_CLIENT_BASE || !isBroadcast(p->to) || !nodeDB)
+    if (nexus::relayRoleFor(p) != meshtastic_Config_DeviceConfig_Role_CLIENT_BASE || !isBroadcast(p->to) || !nodeDB)
+        return false;
+    if (!meshtastic::nexusFeatureOn(meshtastic::FEATURE_BASEFILL))
         return false;
 
     const NodeNum self = nodeDB->getNodeNum();
     for (size_t i = 0; i < nodeDB->getNumMeshNodes(); i++) {
         const meshtastic_NodeInfoLite *node = nodeDB->getMeshNodeByIndex(i);
         if (!node || node->num == self || !nodeInfoLiteIsFavorite(node) || !node->has_hops_away || node->hops_away != 0)
+            continue;
+        // Nexus: a favorite not heard lately may have moved away; counting it would keep the base filling in forever
+        if (sinceLastSeen(node) >= NEXTHOP_NEIGHBOR_FRESH_SECS)
             continue;
 
         const uint8_t relayer = nodeDB->getLastByteOfNodeNum(node->num);

@@ -879,7 +879,9 @@ void RadioLibInterface::clampToLateRebroadcastWindow(NodeNum from, PacketId id)
     // Look for non-late packets only, so we don't do this twice!
     meshtastic_MeshPacket *p = txQueue.remove(from, id, true, false);
     if (p) {
-        if (shouldRebroadcastEarlyLikeRouter(p)) {
+        // Only BASEEARLY's slot is kept: TIMING ROUTER alone still lets ROUTER_LATE and LATEBASE move a packet late.
+        // TIMING CLIENT makes shouldRebroadcastEarlyLikeRouter() false, so the packet was never early to begin with.
+        if (baseRelaysFavoriteEarly(p) && shouldRebroadcastEarlyLikeRouter(p)) {
             // Keep the early slot, a late relay would defeat its purpose
             if (!txQueue.enqueue(p))
                 packetPool.release(p);
@@ -976,6 +978,10 @@ bool RadioLibInterface::sendRawFrame(const uint8_t *bytes, size_t len)
         rnodeRadioDirty = true;
 #endif
     configHardwareForSend();
+    rawTxSfUsed = rawTxSf ? rawTxSf : getSF();
+    timingSf = rawTxSfUsed;
+    rawTxAirtimeMs = getPacketTime(rawTxLen, false);
+    timingSf = 0;
     int res = iface->startTransmit(rawTxBuf, rawTxLen);
     if (res != RADIOLIB_ERR_NONE) {
         LOG_ERROR("sendRawFrame startTransmit failed, error=%d", res);
@@ -1043,11 +1049,18 @@ bool RadioLibInterface::queueJenCoreFrame(const uint8_t *bytes, size_t len)
 #endif
 }
 
+void RadioLibInterface::logAirtimeSf(reportTypes type, uint32_t ms, uint8_t sf)
+{
+    airTime->logAirtime(type, ms);
+    sfAirtime.log(type == TX_LOG, sf, ms, airTime->getSecondsSinceBoot());
+}
+
 void RadioLibInterface::completeRawSend()
 {
     rawSending = false;
-    uint32_t xmitMsec = getPacketTime(rawTxLen, false);
-    airTime->logAirtime(TX_LOG, xmitMsec);
+    uint32_t xmitMsec = rawTxAirtimeMs ? rawTxAirtimeMs : getPacketTime(rawTxLen, false);
+    rawTxAirtimeMs = 0;
+    logAirtimeSf(TX_LOG, xmitMsec, rawTxSfUsed);
 #if NEXUS_ENABLE_JENCORE_SNIFFER
     if (rawSendingType == RAW_SEND_JENCORE) {
         jencoreRepeater.txAirtimeMs += xmitMsec;
@@ -1500,8 +1513,9 @@ void RadioLibInterface::finishSentPacket(meshtastic_MeshPacket *p)
     if (!p)
         return;
     // Packet has been sent, count it toward our TX airtime utilization.
-    uint32_t xmitMsec = getPacketTime(p);
-    airTime->logAirtime(TX_LOG, xmitMsec);
+    uint32_t xmitMsec = (p->id == lastTxAirtimeId && lastTxAirtimeMs) ? lastTxAirtimeMs : getPacketTime(p);
+    lastTxAirtimeMs = 0;
+    logAirtimeSf(TX_LOG, xmitMsec, lastTxSf);
 #if NEXUS_ENABLE_JENCORE_SNIFFER
     meshtasticTxAirtimeMs += xmitMsec;
 #endif
@@ -1576,8 +1590,11 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
         length = iface->getPacketLength();
     }
 
-    if (wasCadHandoff)
+    if (wasCadHandoff) {
         LOG_DEBUG_RADIO("CAD>RX pkt");
+        if (captured)
+            handoffFrameEndedRx = true;
+    }
 
     // Some drivers report this as a 16 bit value, so a bad readback can overrun radioBuffer in readData()
     if (length > sizeof(radioBuffer)) {
@@ -1588,14 +1605,24 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
         return;
     }
 
+    // Time the frame at the SF it arrived on: a side detector's frame is SF7/SF8, not the main SF (2x / 4x longer)
+    uint8_t rxDetector = 0;
+    if (captured) {
+        if (captured->detectorValid)
+            rxDetector = captured->detector;
+    } else {
+        (void)readRxDetector(rxDetector); // LR2021 only; the others leave 0 (the main detector)
+    }
+    timingSf = sfForRxDetector(rxDetector);
     rxCapturedHeader = captured; // null on the thread path, where the chip still holds this frame's status
     uint32_t rxMsec = getPacketTime(length, true);
     rxCapturedHeader = nullptr;
+    timingSf = 0;
 
 #ifndef DISABLE_WELCOME_UNSET
     if (config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_UNSET) {
         LOG_WARN("lora rx disabled: Region unset");
-        airTime->logAirtime(RX_ALL_LOG, rxMsec);
+        logAirtimeSf(RX_ALL_LOG, rxMsec, 0);
         if (!captured) // for a captured frame the readout task's readData() already cleared them
             clearReadIrqs();
         return;
@@ -1614,7 +1641,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
         // The chip's CRC covered what came over the air, not the buffer our payload was written into
         LOG_WARN("Drop rx packet, %u bytes: a TX payload was staged over its buffer while it arrived", (unsigned)length);
         rxBad++;
-        airTime->logAirtime(RX_ALL_LOG, rxMsec);
+        logAirtimeSf(RX_ALL_LOG, rxMsec, 0);
         return;
     }
     if (state != RADIOLIB_ERR_NONE) {
@@ -1626,7 +1653,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
                   radioBuffer.header.next_hop, radioBuffer.header.relay_node);
         rxBad++;
 
-        airTime->logAirtime(RX_ALL_LOG, rxMsec);
+        logAirtimeSf(RX_ALL_LOG, rxMsec, 0);
         // Only where readData() returned before its own clear. A CRC mismatch is the common error on a noisy
         // channel and comes back with the flags already cleared, so clearing again would drop the RX_DONE of a
         // frame that completed while this error was being logged. The task clears its own failed reads, so a
@@ -1635,6 +1662,9 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
             clearReadIrqs();
 
     } else {
+        // For packets built from this frame outside the normal path below (JenCore, raw tunnel); the
+        // multi-SF branch refines it once it knows the detector.
+        lastRxSfTier = rxSfTierFor(captured && captured->detectorValid ? captured->detector : 0);
 #if HAS_NEXUS
         const bool multiSF = meshtastic::nexusModule && meshtastic::nexusModule->multiSFConfig.enabled;
 #else
@@ -1647,6 +1677,8 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
             const bool usedCaptured = captured && captured->detectorValid;
             const uint8_t tier = usedCaptured ? meshtastic::nexusModule->multiSFProtocolForDetector(captured->detector)
                                                : readRxTierProtocol();
+            // readRxTierProtocol() refreshed lastRxDetectorIndex() on the live path
+            lastRxSfTier = rxSfTierFor(usedCaptured ? captured->detector : lastRxDetectorIndex());
             // "captured=0" means the live (uncaptured) path ran, which only happens when the readout
             // task did not hand this frame to us.
             LOG_DEBUG("LR2021 multi-SF frame: captured=%d detector=%u tier=%u len=%u", (int)usedCaptured,
@@ -1700,7 +1732,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
                 if (handled || tier == meshtastic::nexus::TIER_DOUBLESHARED) {
                     if (!handled)
                         rxGood++;
-                    airTime->logAirtime(RX_LOG, rxMsec);
+                    logAirtimeSf(RX_LOG, rxMsec, (uint8_t)(lastRxSfTier & 0x0F));
                     return;
                 }
                 // TRIPLESHARED: fall through so a Meshtastic frame on 0x12 parses normally.
@@ -1734,7 +1766,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
                 } else {
                     LOG_WARN("MultiSF: unknown tier protocol %u", tier);
                 }
-                airTime->logAirtime(RX_LOG, rxMsec);
+                logAirtimeSf(RX_LOG, rxMsec, (uint8_t)(lastRxSfTier & 0x0F));
                 return;
             }
         }
@@ -1749,7 +1781,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
             !isMeshtasticOnOurChannels(length)) {
             if (!JenCoreRepeater::isFrameRegionAllowed((const uint8_t *)&radioBuffer, length)) {
                 LOG_DEBUG("JenCore frame dropped: region scope mismatch");
-                airTime->logAirtime(RX_LOG, rxMsec);
+                logAirtimeSf(RX_LOG, rxMsec, (uint8_t)(lastRxSfTier & 0x0F));
                 return;
             }
             // A frame the readout task captured carries its own SNR/RSSI; the chip may already be on the next frame.
@@ -1765,7 +1797,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
             jencoreRepeater.handleReceivedFrame((const uint8_t *)&radioBuffer, length, snr, getPacketTime(length, false), rssi,
                                                 getLastRxFrequencyError(), getLastRxCodingRate());
             wakeJenCoreRelay(); // when the adaptive relay delay elapses
-            airTime->logAirtime(RX_LOG, rxMsec);
+            logAirtimeSf(RX_LOG, rxMsec, (uint8_t)(lastRxSfTier & 0x0F));
             jencoreRepeater.rxAirtimeMs += rxMsec;
             return; // do not deliver to the local router
         }
@@ -1782,7 +1814,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
             if (!isOurMeshPacket &&
                 rnodeEngine.handleReceivedRadioPacket((const uint8_t *)&radioBuffer, length, iface->getSNR(),
                                                       (int32_t)lround(iface->getRSSI()))) {
-                airTime->logAirtime(RX_LOG, rxMsec);
+                logAirtimeSf(RX_LOG, rxMsec, (uint8_t)(lastRxSfTier & 0x0F));
                 return; // Handled by Reticulum RNode engine, do not deliver to local router
             }
         }
@@ -1794,7 +1826,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
         if (payloadLen < 0) {
             LOG_WARN("Ignore received packet too short");
             rxBad++;
-            airTime->logAirtime(RX_ALL_LOG, rxMsec);
+            logAirtimeSf(RX_ALL_LOG, rxMsec, (uint8_t)(lastRxSfTier & 0x0F));
         } else {
             rxGood++;
             lastRxGoodMs = millis();
@@ -1809,7 +1841,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
             // nodes.
             meshtastic_MeshPacket *mp = packetPool.allocZeroed();
             if (!mp) {
-                airTime->logAirtime(RX_LOG, rxMsec);
+                logAirtimeSf(RX_LOG, rxMsec, (uint8_t)(lastRxSfTier & 0x0F));
                 return;
             }
 
@@ -1828,6 +1860,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
             mp->relay_node = mp->hop_start == 0 ? NO_RELAY_NODE : radioBuffer.header.relay_node;
 
             if (captured) {
+                mp->rx_sf_tier = rxSfTierFor(captured->detectorValid ? captured->detector : 0);
                 // What addReceiveMetadata() reads, read by the task before the next frame could replace it
                 if (meshtastic::nexusModule && meshtastic::nexusModule->altModem.mode != 0)
                     mp->rx_snr = meshtastic::NexusModule::altPseudoSnr((float)captured->rssi);
@@ -1840,6 +1873,8 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
                     mp->rx_coding_rate = captured->rxCR;
             } else {
                 addReceiveMetadata(mp);
+                mp->rx_sf_tier = rxSfTierFor(lastRxDetectorIndex()); // the LR2021 one just read the detector
+                lastRxSfTier = mp->rx_sf_tier;
             }
 
             mp->which_payload_variant =
@@ -1854,7 +1889,7 @@ void RadioLibInterface::handleReceiveInterrupt(const CapturedRxInfo *captured)
             loraRxPacketObservable.notifyObservers(mp->from);
 #endif
 
-            airTime->logAirtime(RX_LOG, rxMsec);
+            logAirtimeSf(RX_LOG, rxMsec, (uint8_t)(lastRxSfTier & 0x0F));
 
             deliverToReceiver(mp);
         }
@@ -2515,6 +2550,18 @@ unsigned RadioLibInterface::deliverCapturedFrames()
         delivered++;
         handleReceiveInterrupt(&info);
     }
+    // A delivered frame ended a CAD handoff's bounded RX, leaving the chip in standby. Nothing else would put it back:
+    // ISR_RX sees no terminal IRQ (readData() cleared them) and the handoff wait is already cleared, so the node
+    // would stay deaf on every SF until its next TX - typically when a relay's CAD hears another copy of the same
+    // packet and the relay is then cancelled as a dupe.
+    if (handoffFrameEndedRx) {
+        handoffFrameEndedRx = false;
+        if (isReceiving && !isSending()) {
+            LOG_DEBUG_RADIO("CAD>RX frame ended the handoff RX, re-arming");
+            RadioSequence seq(this);
+            rearmReceive();
+        }
+    }
     return delivered;
 }
 #endif
@@ -2596,6 +2643,9 @@ bool RadioLibInterface::startSend(meshtastic_MeshPacket *txp)
 
         PROF_DO(prof::markEnd(txp->id, prof::SLOT_TXQ, prof::TX_QUEUE));
         PROF_DO(prof::txStartAt = micros());
+        lastTxSf = getSF(); // after the TX hook's SF switch, before it restores the main SF
+        lastTxAirtimeMs = getPacketTime(txp);
+        lastTxAirtimeId = txp->id;
         int res = startTransmitFrame(numbytes);
         if (res != RADIOLIB_ERR_NONE) {
             LOG_ERROR("startTransmit failed, error=%d", res);

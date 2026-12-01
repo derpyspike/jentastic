@@ -1,3 +1,4 @@
+#include "NexusSfRelay.h"
 #include "Router.h"
 #include "AdminKeys.h"
 #include "Channels.h"
@@ -267,8 +268,8 @@ bool Router::shouldDecrementHopLimit(const meshtastic_MeshPacket *p)
 
     // Check if both local device and previous relay are routers (including CLIENT_BASE)
     bool localIsRouter =
-        IS_ONE_OF(config.device.role, meshtastic_Config_DeviceConfig_Role_ROUTER, meshtastic_Config_DeviceConfig_Role_ROUTER_LATE,
-                  meshtastic_Config_DeviceConfig_Role_CLIENT_BASE);
+        IS_ONE_OF(nexus::relayRoleFor(p), meshtastic_Config_DeviceConfig_Role_ROUTER, meshtastic_Config_DeviceConfig_Role_ROUTER_LATE,
+                  meshtastic_Config_DeviceConfig_Role_CLIENT_BASE); // role by the SF it came in on (SETROLESF)
 
     // If local device isn't a router, always decrement
     if (!localIsRouter) {
@@ -1061,7 +1062,7 @@ DecodeState perhapsDecode(meshtastic_MeshPacket *p)
     PROF_SCOPE(DECODE);
     concurrency::LockGuard g(cryptLock);
 
-    if (config.device.rebroadcast_mode == meshtastic_Config_DeviceConfig_RebroadcastMode_KNOWN_ONLY &&
+    if (nexus::relayModeFor(p) == meshtastic_Config_DeviceConfig_RebroadcastMode_KNOWN_ONLY && // by SF (SETREBROADCASTSF)
         !nodeInfoLiteHasUser(nodeDB->getMeshNode(p->from))) {
         LOG_DEBUG("Node 0x%08x not in nodeDB, Rebroadcast KNOWN_ONLY ignores packet", p->from);
         return DecodeState::DECODE_FAILURE;
@@ -1751,7 +1752,7 @@ void Router::dispatchReceived(meshtastic_MeshPacket *p, RxSource src)
 #endif
 
         bool shouldIgnoreNonstandardPorts =
-            config.device.rebroadcast_mode == meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY;
+            nexus::relayModeFor(p) == meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY;
 #if USERPREFS_EVENT_MODE
         shouldIgnoreNonstandardPorts = true;
 #endif

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MeshPacketQueue.h"
+#include "NexusSfAirtime.h"
 #include "RadioInterface.h"
 #include "concurrency/NotifiedWorkerThread.h"
 
@@ -169,7 +170,13 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     static void isrTxLevel0(), isrLevel0Common(PendingISR code);
 
     ModemType_t modemType = RADIOLIB_MODEM_LORA;
-    DataRate_t getDataRate() const { return {.lora = {.spreadingFactor = sf, .bandwidth = bw, .codingRate = cr}}; }
+    DataRate_t getDataRate() const
+    {
+        return {.lora = {.spreadingFactor = timingSf ? timingSf : sf, .bandwidth = bw, .codingRate = cr}};
+    }
+    /// Nexus: when set, getPacketTime() times the frame at this SF instead of the radio's current one (a side
+    /// detector's RX, a raw frame sent on its tier SF). Set only around the call.
+    uint8_t timingSf = 0;
     PacketConfig_t getPacketConfig() const
     {
         return {.lora = {.preambleLength = preambleLength,
@@ -366,6 +373,9 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     // Time::getMillis() at which a CAD->RX handoff left the chip listening without us arming it, or 0
     // if none is outstanding. 0 is a sentinel, so it must be tested before any elapsed comparison.
     uint32_t cadHandoffRxStart = 0;
+    /// A frame the readout task captured ended a CAD handoff's bounded RX: the chip is in standby, and the task's
+    /// readData() cleared the IRQs that would have made ISR_RX re-arm it. deliverCapturedFrames() re-arms.
+    bool handoffFrameEndedRx = false;
 
     // True between the handoff and the rearmReceive() that consumes it: the chip is already in RX, so
     // that one re-arm must not standby. Both fields are cleared by setStandby().
@@ -728,6 +738,18 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
     bool rawSending = false;
 
     /** Target SF/syncword for the raw frame being sent (0 = leave unchanged). */
+    /// Nexus: channel / TX use per spreading factor, for /nexus CHUTIL
+    nexus::SfAirtime sfAirtime;
+    /// SF the current frame went out on (the TX hook has restored the main SF by the time it is logged)
+    uint8_t lastTxSf = 0;
+    /// Air time of the frame being sent, taken when it started at its own SF (the TX hook has switched back by
+    /// the time finishSentPacket() logs it)
+    uint32_t lastTxAirtimeMs = 0;
+    PacketId lastTxAirtimeId = 0;
+    uint32_t rawTxAirtimeMs = 0;
+    uint8_t rawTxSfUsed = 0;
+    /// airTime->logAirtime() plus the same time booked to `sf` (0 = unknown)
+    void logAirtimeSf(reportTypes type, uint32_t ms, uint8_t sf);
     uint8_t rawTxSf = 0;
     uint8_t rawTxSync = 0;
     uint8_t getRawTxSf() const { return rawTxSf; }

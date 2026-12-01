@@ -66,6 +66,15 @@ template <typename Vault> bool decodeVault(Vault &out, size_t fileSize, size_t b
         payloadSize = offsetof(Vault, jen_flood);
         break;
     case 75:
+        payloadSize = offsetof(Vault, sf_relay);
+        break;
+    case 76:
+        // Version 76 is skipped and every v76 vault rejected, to avoid breaking on an incompatible vault from
+        // @Javi_RF's fork (jentastic-clean, branch nexus-same-sf), which saves its own v76 layout for per-SF roles and
+        // rebroadcast modes. It shares our magic and CRC scheme, so a v76 file that happened to have our v76 size would
+        // pass every check below and its bytes would be read as our fields. Our per-SF settings are v77.
+        return reject("v76 is another firmware's format");
+    case 77:
         payloadSize = offsetof(Vault, crc32);
         break;
     default:
@@ -283,6 +292,27 @@ inline bool parseSideDetectors(const char *args, uint8_t *sfs, uint8_t *syncword
 inline bool parseSideDetectors(const char *args, uint8_t *sfs, size_t capacity, uint8_t &count)
 {
     return parseSideDetectors(args, sfs, nullptr, capacity, count);
+}
+
+/// Channel rule for a received /nexus command, applied before the signature and DM checks
+enum class NexusChannelRule : uint8_t {
+    Allowed,         // go on to the signature / DM checks
+    LocalOverMesh,   // -local that did not come from this node
+    NotNexusChannel, // from this node, on a channel that is not a Nexus channel
+    Ignored,         // from the mesh, not on a Nexus channel and not a DM: dropped without a reply
+};
+
+/// /nexus runs only on a Nexus channel, including from our own phone. -local is the one prefix allowed on any
+/// channel, and only from this node. A DM from the mesh goes on to the ALLOW_DM check.
+inline NexusChannelRule nexusChannelRule(bool isInternal, bool isNexusChannel, bool isDM, bool isLocalOnly)
+{
+    if (isLocalOnly)
+        return isInternal ? NexusChannelRule::Allowed : NexusChannelRule::LocalOverMesh;
+    if (isNexusChannel)
+        return NexusChannelRule::Allowed;
+    if (isInternal)
+        return NexusChannelRule::NotNexusChannel;
+    return isDM ? NexusChannelRule::Allowed : NexusChannelRule::Ignored;
 }
 
 } // namespace meshtastic::nexus

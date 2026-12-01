@@ -335,13 +335,7 @@ template <typename T> int16_t LR20x0Interface<T>::programAltModemFSK()
         lora.setRfSwitchTable(lr20x0_rfswitch_dio_pins, lr20x0_rfswitch_table);
 #endif
     (void)lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain ? LR2021_RX_GAIN_BOOST_LEVEL : 0);
-#if RADIOLIB_GODMODE
-    {
-        uint8_t rampTimes[4] = {15, 15, 15, 15};
-        (void)lora.setRegMode(RADIOLIB_LR2021_REG_MODE_SIMO_NORMAL, rampTimes);
-    }
-#endif
-    applyDcdcWorkaround();
+    applyRegulator();
 
     LOG_INFO("LR2021 GFSK armed: BR=%.1fk dev=%.1fk bw=%.1fk pre=%u freq=%.3f", m.brKbps,
              m.freqDevKHz, m.rxBwKHz, m.preambleBits, getFreq());
@@ -384,13 +378,7 @@ template <typename T> int16_t LR20x0Interface<T>::programAltModemFLRC()
         lora.setRfSwitchTable(lr20x0_rfswitch_dio_pins, lr20x0_rfswitch_table);
 #endif
     (void)lora.setRxBoostedGainMode(config.lora.sx126x_rx_boosted_gain ? LR2021_RX_GAIN_BOOST_LEVEL : 0);
-#if RADIOLIB_GODMODE
-    {
-        uint8_t rampTimes[4] = {15, 15, 15, 15};
-        (void)lora.setRegMode(RADIOLIB_LR2021_REG_MODE_SIMO_NORMAL, rampTimes);
-    }
-#endif
-    applyDcdcWorkaround();
+    applyRegulator();
 
     LOG_INFO("LR2021 FLRC armed: BR=%.1fk cr=%u bt=%u pre=%u freq=%.3f", m.brKbps, cr, shaping,
              m.preambleBits, getFreq());
@@ -557,7 +545,6 @@ template <typename T> bool LR20x0Interface<T>::reconfigure()
         lr2021->applyStoredSideDetectors();
     }
 
-
     startReceive();
     lr20x0LastFreqMHz = freq;
     return reconfigureSuccess;
@@ -657,7 +644,6 @@ template <typename T> bool LR20x0Interface<T>::fullBegin(float freq)
             LR2021Interface *lr2021 = static_cast<LR2021Interface *>(this);
             lr2021->applyStoredSideDetectors();
         }
-
 
         return true;
     }
@@ -777,7 +763,6 @@ template <typename T> int16_t LR20x0Interface<T>::setSpreadingFactorLive(uint8_t
             return err;
         }
         sf = targetSf;
-        applyDcdcWorkaround();
 
         bool sideDetectorsUsable = !meshtastic::nexusModule || meshtastic::nexusModule->altModem.mode == 0;
 #if NEXUS_ENABLE_RNODE
@@ -812,13 +797,20 @@ template <typename T> uint8_t LR20x0Interface<T>::getLastRxCodingRate()
 
 template <typename T> uint8_t LR20x0Interface<T>::getLastRxSF()
 {
+    return sfForRxDetector(lastRxDetector);
+}
+
+template <typename T> uint8_t LR20x0Interface<T>::sfForRxDetector(uint8_t detector)
+{
 #if (defined(USE_LR2021) || defined(ARCH_PORTDUINO)) && RADIOLIB_EXCLUDE_LR2021 != 1
-    if (lastRxDetector > 0) {
+    if (detector > 0) {
         auto *lr2021 = static_cast<LR2021Interface *>(this);
-        if (lr2021 && (lastRxDetector - 1) < lr2021->sideDetectorsCount()) {
-            return lr2021->sideDetectors()[lastRxDetector - 1];
+        if (lr2021 && (detector - 1) < lr2021->sideDetectorsCount()) {
+            return lr2021->sideDetectors()[detector - 1];
         }
     }
+#else
+    (void)detector;
 #endif
     return sf;
 }

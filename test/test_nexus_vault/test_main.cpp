@@ -145,6 +145,79 @@ void test_a_stale_tmp_is_replaced()
     TEST_ASSERT_EQUAL_UINT32(sizeof(kImage), fs.files["/nexus.bin"].size());
 }
 
+// --- nexus::decodeVault: which vault versions load -------------------------------------------------------------
+//
+// v76 is a friend's fork's format (jentastic-clean: roles / rebroadcast modes per SF). It shares our magic and CRC
+// scheme, so a v76 file of the right size would pass every other check and its bytes be read as our fields. Ours
+// skips 76: v77 adds sf_relay (per-SF relay role / mode). Guarded: v76 accepted (e.g. a `case 76` added while
+// porting); v77 or v75 refused; a v75 file read with v77's size.
+// decodeVault() is a template over the vault type; this stand-in has the field names it takes offsets of.
+namespace
+{
+struct __attribute__((packed)) TestVault {
+    char magic[4];
+    uint32_t version;
+    uint8_t head[8];
+    uint8_t features_mask[8];
+    uint8_t nexusVariantBits[4];
+    uint8_t volt_rules[4];
+    uint8_t split_config[4];
+    uint8_t multi_sf[4];
+    uint8_t jen_config[4];
+    uint8_t jen_regions[4];
+    uint8_t tier_channels[4];
+    uint8_t jen_advert[4];
+    uint8_t jen_flood[4];
+    uint8_t sf_relay[16];
+    uint32_t crc32;
+};
+
+// A file of `version` holding `payload` bytes plus its CRC, valid magic; returns decodeVault()'s verdict and reason
+bool decodeFile(uint32_t version, size_t payload, const char **reason)
+{
+    TestVault v;
+    memset(&v, 0xA5, sizeof(v));
+    memcpy(v.magic, "JenT", 4);
+    v.version = version;
+    const uint32_t crc = meshtastic::nexus::crc32(&v, payload);
+    memcpy(reinterpret_cast<uint8_t *>(&v) + payload, &crc, sizeof(crc));
+    return meshtastic::nexus::decodeVault(v, payload + sizeof(crc), payload + sizeof(crc), reason);
+}
+bool decodeFullSize(uint32_t version, const char **reason)
+{
+    return decodeFile(version, offsetof(TestVault, crc32), reason);
+}
+} // namespace
+
+static void test_decodeVault_v77_loads(void)
+{
+    const char *reason = nullptr;
+    TEST_ASSERT_TRUE(decodeFullSize(77, &reason));
+    TEST_ASSERT_EQUAL_STRING("OK", reason);
+}
+
+static void test_decodeVault_v75_still_loads(void)
+{
+    const char *reason = nullptr;
+    TEST_ASSERT_TRUE(decodeFile(75, offsetof(TestVault, sf_relay), &reason)); // v75 ends before sf_relay
+    TEST_ASSERT_FALSE(decodeFullSize(75, &reason));                           // v75 never had v77's size
+    TEST_ASSERT_EQUAL_STRING("size does not match version", reason);
+}
+
+static void test_decodeVault_v76_is_rejected_even_when_size_and_crc_fit(void)
+{
+    const char *reason = nullptr;
+    TEST_ASSERT_FALSE(decodeFullSize(76, &reason));
+    TEST_ASSERT_EQUAL_STRING("v76 is another firmware's format", reason);
+}
+
+static void test_decodeVault_unknown_newer_version_is_rejected(void)
+{
+    const char *reason = nullptr;
+    TEST_ASSERT_FALSE(decodeFullSize(78, &reason));
+    TEST_ASSERT_EQUAL_STRING("unsupported version", reason);
+}
+
 void setup()
 {
     initializeTestEnvironment();
@@ -154,6 +227,10 @@ void setup()
     RUN_TEST(test_a_failed_readback_removes_the_tmp);
     RUN_TEST(test_a_failed_rename_removes_the_tmp);
     RUN_TEST(test_a_stale_tmp_is_replaced);
+    RUN_TEST(test_decodeVault_v77_loads);
+    RUN_TEST(test_decodeVault_v75_still_loads);
+    RUN_TEST(test_decodeVault_v76_is_rejected_even_when_size_and_crc_fit);
+    RUN_TEST(test_decodeVault_unknown_newer_version_is_rejected);
     exit(UNITY_END());
 }
 

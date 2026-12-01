@@ -60,7 +60,7 @@
             # Native-TFT display backend (not needed by the plain native env).
             libinput
             libxkbcommon
-            xorg.libX11
+            libx11
             yder
             zlib
           ];
@@ -73,6 +73,15 @@
             unzip
           ];
 
+          # Track nixpkgs PlatformIO (6.2.0), matching upstream's espressif32
+          # platform requirement (55.03.312-1 needs >=6.2.0). The custom FHS
+          # wrapper is kept for the uv/pip and PYTHONPATH handling the esp32
+          # build scripts need.
+          platformioCore = pkgs.platformio-core;
+          platformio = pkgs.callPackage ./nix/platformio-chrootenv/package.nix {
+            platformio-core = platformioCore;
+          };
+
           # PlatformIO's native env passes bare -l flags and does not read the
           # Nix setup hooks, so expose the store paths the Debian CI gets from
           # /usr/include and /usr/lib.
@@ -84,7 +93,7 @@
           default = pkgs.mkShell {
             buildInputs = [
               python3
-              pkgs.platformio
+              platformio
             ]
             ++ nativeDeps
             ++ tools;

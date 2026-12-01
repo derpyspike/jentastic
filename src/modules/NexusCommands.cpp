@@ -25,6 +25,8 @@
 #include "UptimeClock.h"
 #include "mesh/JenCoreMeta.h"
 #include "mesh/JenTag.h"
+#include "mesh/OxiBackupStore.h"
+#include <new>
 #if NEXUS_ENABLE_MICRORETICULUM
 #include "mesh/MicroReticulumEngine.h"
 #endif
@@ -34,6 +36,12 @@
 #include "mesh/Throttle.h"
 #include "modules/NexusModule.h"
 #include "modules/NexusTxHook.h"
+#include "mesh/NexusSfRelay.h"
+#if HAS_BLUETOOTH && defined(ARCH_NRF52) && !MESHTASTIC_EXCLUDE_BLUETOOTH
+#include <bluefruit.h> // /nexus BLE
+#elif HAS_BLUETOOTH && defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_BLUETOOTH
+#include <BLEDevice.h> // /nexus BLE
+#endif
 #include "NexusVoltRuleCheck.h"
 #if NEXUS_ENABLE_EXTERNAL_FLASH && defined(ARCH_NRF52)
 #include "platform/nrf52/NexusExtStorage.h"
@@ -565,6 +573,168 @@ static bool isJenWanKeyCommand(const char *cmd)
 }
 #endif
 
+// TA / MA arguments: "<ON|OFF> [0|1|2]". Returns an error text, or nullptr
+// after updating enabled/mode. Any other mode would be stored and never match.
+static const char *parseAlertArgs(const char *p, bool &enabled, uint8_t &mode)
+{
+    if (!*p)
+        return nullptr;
+    char val[16] = {0};
+    int i = 0;
+    while (p[i] && p[i] != ' ' && i < 15) {
+        val[i] = p[i];
+        i++;
+    }
+    bool on;
+    if (strcasecmp(val, "ON") == 0)
+        on = true;
+    else if (strcasecmp(val, "OFF") == 0)
+        on = false;
+    else
+        return "expected ON|OFF [0=direct|1=relay|2=both]";
+    const char *m = p + i;
+    while (*m == ' ')
+        m++;
+    if (*m && (m[0] < '0' || m[0] > '2' || (m[1] != '\0' && m[1] != ' ')))
+        return "mode must be 0 (direct), 1 (relay) or 2 (both)";
+    enabled = on;
+    if (*m)
+        mode = (uint8_t)(m[0] - '0');
+    return nullptr;
+}
+
+// TEXTSF / TEXTCSF: broadcast a text on channel `ch` at spreading factor `sf` (this packet
+// only; freq/BW/CR unchanged). Writes the reply text.
+static void sendTextOnSf(uint8_t sf, int ch, const char *msg, char *reply, size_t replySize)
+{
+    const uint8_t minSf = (radioType == RF95_RADIO) ? 6 : 5;
+    RadioInterface *rif = router ? router->getInterface() : nullptr;
+    if (sf < minSf || sf > 12) {
+        snprintf(reply, replySize, "JT: SF must be %u-12 on this radio", (unsigned)minSf);
+        return;
+    }
+    if (!rif) {
+        snprintf(reply, replySize, "JT: No LoRa radio");
+        return;
+    }
+    while (*msg == ' ')
+        msg++;
+    if (*msg == '\0') {
+        snprintf(reply, replySize, "JT: Empty message");
+        return;
+    }
+    meshtastic_MeshPacket *tp = router->allocForSending();
+    if (!tp) {
+        snprintf(reply, replySize, "JT: Text not sent: radio queue full, try again.");
+        return;
+    }
+    tp->decoded.portnum = meshtastic_PortNum_TEXT_MESSAGE_APP;
+    tp->to = 0xFFFFFFFF;
+    tp->channel = ch;
+    size_t msgLen = strlen(msg);
+    if (msgLen > sizeof(tp->decoded.payload.bytes))
+        msgLen = sizeof(tp->decoded.payload.bytes);
+    memcpy(tp->decoded.payload.bytes, msg, msgLen);
+    tp->decoded.payload.size = msgLen;
+    // The syncword / power of the Meshtastic tier on that SF, so its nodes hear it (TIER main may be RNode 0x12).
+    // Pinned: TIER's channel tagging in onClientSendPacket() leaves this SF alone.
+    uint8_t sync = 0;
+    int8_t pwr = 0x7F;
+    const bool tierHeard = !meshtastic::nexusModule || meshtastic::nexusModule->meshtasticTxForSf(sf, sync, pwr);
+    NexusTxHook::setOverride(tp->id, sf, pwr, sync, true);
+    if (service)
+        service->sendToMesh(tp);
+    snprintf(reply, replySize, "JT: Text sent on SF%u to Ch %d (%s)%s%s", (unsigned)sf, ch, channels.getByIndex(ch).settings.name,
+             sf == NexusTxHook::homeSf(rif) ? " (same as main SF)" : "",
+             tierHeard ? "" : "\nnote: no Meshtastic tier on that SF, main syncword");
+}
+
+// SETROLESF / SETREBROADCASTSF: names and parsing for the per-SF relay policy (src/mesh/NexusSfRelay.h)
+static const char *sfRoleName(uint8_t r)
+{
+    switch (r) {
+    case meshtastic_Config_DeviceConfig_Role_CLIENT:
+        return "CLIENT";
+    case meshtastic_Config_DeviceConfig_Role_CLIENT_MUTE:
+        return "CLIENT_MUTE";
+    case meshtastic_Config_DeviceConfig_Role_ROUTER:
+        return "ROUTER";
+    case meshtastic_Config_DeviceConfig_Role_ROUTER_LATE:
+        return "ROUTER_LATE";
+    case meshtastic_Config_DeviceConfig_Role_CLIENT_BASE:
+        return "CLIENT_BASE";
+    default:
+        return "OTHER";
+    }
+}
+static const char *sfModeName(uint8_t m)
+{
+    static const char *names[] = {"ALL", "ALL_SKIP", "LOCAL_ONLY", "KNOWN_ONLY", "NONE", "CORE_ONLY"};
+    return m < sizeof(names) / sizeof(names[0]) ? names[m] : "?";
+}
+// false if not a role SETROLESF offers; OFF gives UNSET
+static bool parseSfRole(const char *s, uint8_t &out)
+{
+    if (!strcasecmp(s, "OFF")) out = ::nexus::SfRelayPolicy::UNSET;
+    else if (!strcasecmp(s, "CLIENT")) out = meshtastic_Config_DeviceConfig_Role_CLIENT;
+    else if (!strcasecmp(s, "MUTE") || !strcasecmp(s, "CLIENT_MUTE")) out = meshtastic_Config_DeviceConfig_Role_CLIENT_MUTE;
+    else if (!strcasecmp(s, "ROUTER") || !strcasecmp(s, "RTR")) out = meshtastic_Config_DeviceConfig_Role_ROUTER;
+    else if (!strcasecmp(s, "LATE") || !strcasecmp(s, "ROUTER_LATE")) out = meshtastic_Config_DeviceConfig_Role_ROUTER_LATE;
+    else if (!strcasecmp(s, "BASE") || !strcasecmp(s, "CLIENT_BASE")) out = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
+    else return false;
+    return true;
+}
+static bool parseSfMode(const char *s, uint8_t &out)
+{
+    if (!strcasecmp(s, "OFF")) out = ::nexus::SfRelayPolicy::UNSET;
+    else if (!strcasecmp(s, "ALL")) out = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL;
+    else if (!strcasecmp(s, "ALL_SKIP") || !strcasecmp(s, "ALL_SKIP_DECODING")) out = meshtastic_Config_DeviceConfig_RebroadcastMode_ALL_SKIP_DECODING;
+    else if (!strcasecmp(s, "LOCAL") || !strcasecmp(s, "LOCAL_ONLY")) out = meshtastic_Config_DeviceConfig_RebroadcastMode_LOCAL_ONLY;
+    else if (!strcasecmp(s, "KNOWN") || !strcasecmp(s, "KNOWN_ONLY")) out = meshtastic_Config_DeviceConfig_RebroadcastMode_KNOWN_ONLY;
+    else if (!strcasecmp(s, "NONE")) out = meshtastic_Config_DeviceConfig_RebroadcastMode_NONE;
+    else if (!strcasecmp(s, "CORE") || !strcasecmp(s, "CORE_PORTNUMS_ONLY")) out = meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY;
+    else return false;
+    return true;
+}
+
+// /nexus BLE: Bluetooth TX power, live (not saved; the stack's boot default returns on restart)
+#if HAS_BLUETOOTH && defined(ARCH_NRF52) && !MESHTASTIC_EXCLUDE_BLUETOOTH
+static bool bleSetPower(int dBm, int &applied)
+{
+    static const int8_t allowed[] = {-40, -20, -16, -12, -8, -4, 0, 2, 3, 4, 5, 6, 7, 8}; // nRF52840 SoftDevice
+    for (int8_t a : allowed)
+        if (a == dBm) {
+            Bluefruit.setTxPower(a);
+            applied = Bluefruit.getTxPower();
+            return true;
+        }
+    return false;
+}
+static int bleGetPower() { return Bluefruit.getTxPower(); }
+#define NEXUS_BLE_POWER_HELP "-40|-20|-16|-12|-8|-4|0|2..8"
+#elif HAS_BLUETOOTH && defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_BLUETOOTH
+static bool bleSetPower(int dBm, int &applied)
+{
+    // The chip steps in 3 dB: take the highest step not above the request. Named levels, as the enum values differ per chip.
+    static const struct {
+        int dBm;
+        esp_power_level_t level;
+    } steps[] = {{-12, ESP_PWR_LVL_N12}, {-9, ESP_PWR_LVL_N9}, {-6, ESP_PWR_LVL_N6}, {-3, ESP_PWR_LVL_N3},
+                 {0, ESP_PWR_LVL_N0},    {3, ESP_PWR_LVL_P3},  {6, ESP_PWR_LVL_P6},  {9, ESP_PWR_LVL_P9}};
+    if (dBm < -12 || dBm > 9)
+        return false;
+    esp_power_level_t level = steps[0].level;
+    for (const auto &s : steps)
+        if (s.dBm <= dBm)
+            level = s.level;
+    BLEDevice::setPower(level);
+    applied = BLEDevice::getPower();
+    return true;
+}
+static int bleGetPower() { return BLEDevice::getPower(); }
+#define NEXUS_BLE_POWER_HELP "-12..9 (3 dB steps)"
+#endif
+
 // === END FILE-SCOPE HELPERS ===
 
 // === BEGIN handleNexusCommand (from NexusModule.cpp:1651-8873) ===
@@ -699,29 +869,6 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
 #endif
 
 
-    // Shared scratch region for CLI command format buffers. The dispatch
-    // chain guarantees mutual exclusion: only one arm runs per call, so
-    // all these typed-array views safely alias the same 1024 B. Access via
-    // `cmdBuf.<member>` (e.g. `memset(cmdBuf.sensBuf, 0, sizeof(cmdBuf.sensBuf));`)
-    // — each member is a real array, so `sizeof()` returns its declared size
-    // and the compiler keeps the snprintf bounds checks honest.
-    //
-    // lBuf is 250 to cover both the 160-byte users (PRWHITELIST/RDROP/IDR)
-    // and the 250-byte ZH user; the smaller consumers leave 90 bytes unused
-    // in their window but it's still inside the 1024 B union allocation.
-    union CmdBuf {
-        char raw[1024];
-        char sensBuf[768];
-        char mcuBuf[512];
-        char rlsBuf[512];
-        char otaInfo[384];
-        char b64[400];
-        char pbuf[256];
-        char envBuf[200];
-        char mBuf[160];
-        char lBuf[250];
-    };
-    static CmdBuf cmdBuf;
 
     // 0. Redirection Logic (Meta-command)
     if (strncasecmp(cmd, "R ", 2) == 0 || strncasecmp(cmd, "REDIRECT ", 9) == 0) {
@@ -805,6 +952,42 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
         LOG_WARN("Nexus: Blocking broadcast NAME/OWNER/OTAA-ABP for safety.");
         return; // Silent ignore to prevent mass-wiping a network
     }
+    replySuppressed = false;
+    dispatchNexusCommand(mp, cmd, isBroadcast, replyId, toPhoneOnly, redirect_depth, isDM);
+    finishNexusCommandReply(mp, cmd, replyId, toPhoneOnly, isDM, pagingGenerationBefore);
+}
+
+// The command chain. Any return from here lands in finishNexusCommandReply,
+// so an arm that writes an error into replyMsg and returns early is still sent.
+void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const char *cmd, bool isBroadcast, uint32_t replyId,
+                                       bool toPhoneOnly, int redirect_depth, bool isDM)
+{
+    char (&replyMsg)[NEXUS_MAX_REPLY] = this->replyMsg;
+
+    // Shared scratch region for CLI command format buffers. The dispatch
+    // chain guarantees mutual exclusion: only one arm runs per call, so
+    // all these typed-array views safely alias the same 1024 B. Access via
+    // `cmdBuf.<member>` (e.g. `memset(cmdBuf.sensBuf, 0, sizeof(cmdBuf.sensBuf));`)
+    // — each member is a real array, so `sizeof()` returns its declared size
+    // and the compiler keeps the snprintf bounds checks honest.
+    //
+    // lBuf is 250 to cover both the 160-byte users (PRWHITELIST/RDROP/IDR)
+    // and the 250-byte ZH user; the smaller consumers leave 90 bytes unused
+    // in their window but it's still inside the 1024 B union allocation.
+    union CmdBuf {
+        char raw[1024];
+        char sensBuf[768];
+        char mcuBuf[512];
+        char rlsBuf[512];
+        char otaInfo[384];
+        char b64[400];
+        char pbuf[256];
+        char envBuf[200];
+        char mBuf[160];
+        char lBuf[250];
+    };
+    static CmdBuf cmdBuf;
+
 
 #if NEXUS_ENABLE_JENWAN
     if (strcasecmp(cmd, "JW") == 0 || strncasecmp(cmd, "JW ", 3) == 0 || strcasecmp(cmd, "LW") == 0 ||
@@ -1146,7 +1329,9 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
             uint8_t decoded[32] = {0};
             size_t written = 0;
             int err = this->nexus_base64_decode(decoded, sizeof(decoded), &written, b64);
-            if (err != 0 || written != sizeof(zero_hop_mask)) {
+            if (err != 0) {
+                snprintf(replyMsg, sizeof(replyMsg), "JT: ZH IMPORT failed (too long, need %u bytes)", (unsigned)sizeof(zero_hop_mask));
+            } else if (written != sizeof(zero_hop_mask)) {
                 snprintf(replyMsg, sizeof(replyMsg), "JT: ZH IMPORT failed (got %u bytes, need %u)", (unsigned)written, (unsigned)sizeof(zero_hop_mask));
             } else {
                 memcpy(zero_hop_mask, decoded, sizeof(zero_hop_mask));
@@ -1404,22 +1589,11 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
     }
     else if (strncasecmp(cmd, "TA ", 3) == 0 || strcasecmp(cmd, "TA") == 0 ||
              strncasecmp(cmd, "TR_ALERT ", 9) == 0 || strcasecmp(cmd, "TR_ALERT") == 0) {
-        const char *p = skipToken(cmd);
-
-        if (*p) {
-            char val[16] = {0};
-            int i = 0;
-            while(p[i] && p[i] != ' ' && i < 15) { val[i] = p[i]; i++; }
-            val[i] = '\0';
-
-            if (strcasecmp(val, "ON") == 0) trace_alert = true;
-            else if (strcasecmp(val, "OFF") == 0) trace_alert = false;
-
-            const char *m = p + i;
-            while(*m == ' ') m++;
-            if (*m) trace_alert_mode = atoi(m);
-        }
-        snprintf(replyMsg, sizeof(replyMsg), "JT: Trace Alert %s (Mode: %u)", trace_alert ? "ON" : "OFF", (unsigned int)trace_alert_mode);
+        const char *err = parseAlertArgs(skipToken(cmd), trace_alert, trace_alert_mode);
+        if (err)
+            snprintf(replyMsg, sizeof(replyMsg), "JT TA: %s", err);
+        else
+            snprintf(replyMsg, sizeof(replyMsg), "JT: Trace Alert %s (Mode: %u)", trace_alert ? "ON" : "OFF", (unsigned int)trace_alert_mode);
     }
     else if (strncasecmp(cmd, "TRUSTED ", 8) == 0 || strcasecmp(cmd, "TRUSTED") == 0) {
         const char* slotStr = (cmd[7] == ' ') ? cmd + 8 : nullptr;
@@ -1464,22 +1638,11 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
     }
     else if (strcasecmp(cmd, "META_ALERT") == 0 || strcasecmp(cmd, "MA") == 0 ||
              strncasecmp(cmd, "META_ALERT ", 11) == 0 || strncasecmp(cmd, "MA ", 3) == 0) {
-        const char *p = skipToken(cmd);
-
-        if (*p) {
-            char val[16] = {0};
-            int i = 0;
-            while(p[i] && p[i] != ' ' && i < 15) { val[i] = p[i]; i++; }
-            val[i] = '\0';
-
-            if (strcasecmp(val, "ON") == 0) meta_alert = true;
-            else if (strcasecmp(val, "OFF") == 0) meta_alert = false;
-
-            const char *m = p + i;
-            while(*m == ' ') m++;
-            if (*m) meta_alert_mode = atoi(m);
-        }
-        snprintf(replyMsg, sizeof(replyMsg), "JT: Meta Alert %s (Mode: %u)", meta_alert ? "ON" : "OFF", (unsigned int)meta_alert_mode);
+        const char *err = parseAlertArgs(skipToken(cmd), meta_alert, meta_alert_mode);
+        if (err)
+            snprintf(replyMsg, sizeof(replyMsg), "JT MA: %s", err);
+        else
+            snprintf(replyMsg, sizeof(replyMsg), "JT: Meta Alert %s (Mode: %u)", meta_alert ? "ON" : "OFF", (unsigned int)meta_alert_mode);
     }
     else if (strcasecmp(cmd, "SETPREAMBLE") == 0 || strcasecmp(cmd, "SETPRE") == 0 || strncasecmp(cmd, "SETPREAMBLE ", 12) == 0 || strncasecmp(cmd, "SETPRE ", 7) == 0) {
         const char *p = skipToken(cmd);
@@ -1663,7 +1826,8 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
                     // Direct macro
                     snprintf(replyMsg, sizeof(replyMsg), "JT: Executing macro '%s'...", name);
                     handleNexusCommand(mp, nexus_macros[slot].command, isBroadcast, replyId, toPhoneOnly, redirect_depth + 1);
-                    return; // Prevent duplicate reply
+                    replySuppressed = true; // the nested call already sent its reply
+                    return;
                 }
             } else snprintf(replyMsg, sizeof(replyMsg), "JT: Macro '%s' not found", name);
         } else if (!isRun && strncasecmp(sub, "DEL ", 4) == 0) {
@@ -1753,7 +1917,8 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
                     anyChar = 1;
                     if (c >= '0' && c <= '9') { hexLen++; b64Len++; hasPrintable++; continue; }
                     if ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) { hexLen++; b64Len++; hasPrintable++; continue; }
-                    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) { hasB64Only = 0; hasPrintable++; hasHexOnly = 0; continue; }
+                    // g-z / G-Z: still base64, just not hex
+                    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) { b64Len++; hasPrintable++; hasHexOnly = 0; continue; }
                     if (c == '+' || c == '/' || c == '=') { hexLen = 0; b64Len++; hasHexOnly = 0; continue; }
                     // Other char -> text
                     hasHexOnly = 0; hasB64Only = 0;
@@ -2038,6 +2203,7 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
                 // Delegate to existing handler with the sub-command as the new cmd.
                 // Original reply_id is preserved; sub-handler fills replyMsg.
                 handleNexusCommand(mp, sub, isBroadcast, replyId, toPhoneOnly, redirect_depth + 1);
+                replySuppressed = true; // the nested call already sent its reply
                 return;
             }
         } else {
@@ -2187,8 +2353,8 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
         }
     }
     // Nexus v66: /nexus FEATURES — toggle feature bits persisted in NexusVault::features_mask
-    // (uint64). Four bits today: FORWARD_OPAQUE_TO_PHONE (0), FORWARD_FOREIGN_PKI_TO_PHONE (1),
-    // DISABLE_AGC_RESET (2), LATEBASE (3).
+    // (uint64). Bits: FORWARD_OPAQUE_TO_PHONE (0), FORWARD_FOREIGN_PKI_TO_PHONE (1),
+    // DISABLE_AGC_RESET (2), LATEBASE (3), RAW_TUNNEL_TO_PHONE (4), BASEFILL (5), BASEEARLY (6).
     // RAM-only per SAVEVAULT SCOPE RULE — operators persist via /nexus SAVE. Mirrors the FIREWALL
     // command's RAM-only posture (only FEATURES persist).
     else if (strcasecmp(cmd, "FEATURES") == 0 || strncasecmp(cmd, "FEATURES ", 9) == 0) {
@@ -2207,30 +2373,25 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
             int l = snprintf(replyMsg, sizeof(replyMsg), "JT FEATURES: 0x%08lX%08lX\n",
                              (unsigned long)(m >> 32),
                              (unsigned long)(m & 0xFFFFFFFFu));
-            l += snprintf(replyMsg + l, sizeof(replyMsg) - l,
-                          "FORWARD_OPAQUE_TO_PHONE:      %s\n",
-                          (m & FEATURE_FORWARD_OPAQUE_TO_PHONE) ? "ON" : "off");
-            l += snprintf(replyMsg + l, sizeof(replyMsg) - l,
-                          "FORWARD_FOREIGN_PKI_TO_PHONE: %s\n",
-                          (m & FEATURE_FORWARD_FOREIGN_PKI_TO_PHONE) ? "ON" : "off");
-            l += snprintf(replyMsg + l, sizeof(replyMsg) - l,
-                          "DISABLE_AGC_RESET:            %s\n",
-                          (m & FEATURE_DISABLE_AGC_RESET) ? "ON" : "off");
-            l += snprintf(replyMsg + l, sizeof(replyMsg) - l,
-                          "RAW_TUNNEL_TO_PHONE:          %s\n",
-                          (m & FEATURE_RAW_TUNNEL_TO_PHONE) ? "ON" : "off");
-            l += snprintf(replyMsg + l, sizeof(replyMsg) - l,
-                          "LATEBASE:                     %s",
-                          (m & FEATURE_LATEBASE) ? "ON" : "off");
+            // One reply is NEXUS_MAX_REPLY (200) bytes: a padded line per bit no longer fits, so the
+            // names are the short aliases FEATURES <NAME> accepts, several to a line.
+            auto st = [m](uint64_t bit) { return (m & bit) ? "ON" : "off"; };
+            snprintf(replyMsg + l, sizeof(replyMsg) - l,
+                     "OPAQUE:%s PKI:%s DISABLE_AGC_RESET:%s RAW:%s\nLATEBASE:%s BASEFILL:%s BASEEARLY:%s",
+                     st(FEATURE_FORWARD_OPAQUE_TO_PHONE), st(FEATURE_FORWARD_FOREIGN_PKI_TO_PHONE),
+                     st(FEATURE_DISABLE_AGC_RESET), st(FEATURE_RAW_TUNNEL_TO_PHONE), st(FEATURE_LATEBASE),
+                     st(FEATURE_BASEFILL), st(FEATURE_BASEEARLY));
         } else if (strcasecmp(sub, "OFF") == 0) {
             // FEATURES OFF: clear all bits.
             setNexusFeaturesHex(0);
             snprintf(replyMsg, sizeof(replyMsg), "JT FEATURES: off (mask=0x0)");
         } else if (strncasecmp(sub, "0x", 2) == 0) {
             // FEATURES 0x<hex>: set mask directly via 0x-prefixed hex.
+            // The whole token must be hex: strtoull alone takes "0x12zz" as 0x12.
             char *endp = nullptr;
+            errno = 0;
             unsigned long long v = strtoull(sub + 2, &endp, 16);
-            if (endp == sub + 2 || (v == ULLONG_MAX && errno == ERANGE)) {
+            if (!isxdigit((unsigned char)sub[2]) || *endp != '\0' || errno == ERANGE) {
                 snprintf(replyMsg, sizeof(replyMsg), "JT FEATURES: bad hex '%s'", sub);
             } else {
                 setNexusFeaturesHex((uint64_t)v);
@@ -2308,10 +2469,16 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
                            strcasecmp(name, "RAW_TUNNEL") == 0 || strcasecmp(name, "RAW") == 0) {
                     bit = FEATURE_RAW_TUNNEL_TO_PHONE;
                     displayName = "RAW_TUNNEL_TO_PHONE";
+                } else if (strcasecmp(name, "BASEFILL") == 0 || strcasecmp(name, "BFILL") == 0) {
+                    bit = FEATURE_BASEFILL;
+                    displayName = "BASEFILL";
+                } else if (strcasecmp(name, "BASEEARLY") == 0 || strcasecmp(name, "BEARLY") == 0) {
+                    bit = FEATURE_BASEEARLY;
+                    displayName = "BASEEARLY";
                 }
                 if (bit == 0) {
                     snprintf(replyMsg, sizeof(replyMsg),
-                             "JT FEATURES: unknown name '%s' (try FORWARD_OPAQUE_TO_PHONE / FORWARD_FOREIGN_PKI_TO_PHONE / DISABLE_AGC_RESET / RAW_TUNNEL / LATEBASE)",
+                             "JT FEATURES: unknown name '%s' (try OPAQUE / PKI / AGC / RAW / LATEBASE / BASEFILL / BASEEARLY)",
                              name);
                 } else {
                     bool turnOn = true;
@@ -2371,6 +2538,42 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
     // before 'else'` errors from the next `else if (SETHEX ...)` at line 2304
     // through the final `}` at line 9158. See station-g3 build log
     // /tmp/station-g3-fix.log for the full cascade.
+    else if (strcasecmp(cmd, "CHUTIL") == 0 || strcasecmp(cmd, "TIER CHUTIL") == 0 || strcasecmp(cmd, "MSF CHUTIL") == 0) {
+        // Channel / TX use per spreading factor, in AirTime's windows (ChU 60 s, TxU 1 h).
+        // Lists every SF heard or sent on in those windows plus the TIER SFs; * = the SF we send on.
+        RadioLibInterface *rli = RadioLibInterface::instance;
+        if (!rli || !airTime) {
+            snprintf(replyMsg, sizeof(replyMsg), "JT: No LoRa radio");
+        } else {
+            const uint32_t now = airTime->getSecondsSinceBoot();
+            const uint8_t mainSf = NexusTxHook::homeSf(rli);
+            uint8_t txSf = mainSf;
+            bool listed[::nexus::SfAirtime::SLOTS] = {};
+            listed[::nexus::SfAirtime::slotForSf(mainSf)] = true;
+            if (multiSFConfig.enabled) {
+                if (const nexus::TierConfig *t = multiSFTxTier())
+                    txSf = t->sf;
+                for (uint8_t i = 0; i < multiSFConfig.side_count; i++)
+                    if (multiSFConfig.side[i].enabled)
+                        listed[::nexus::SfAirtime::slotForSf(multiSFConfig.side[i].sf)] = true;
+            }
+            size_t l = snprintf(replyMsg, sizeof(replyMsg), "JT CHUTIL:\nTotal ChU:%.1f%% TxU:%.1f%%",
+                                airTime->channelUtilizationPercent(), airTime->utilizationTXPercent());
+            for (uint8_t slot = 0; slot < ::nexus::SfAirtime::SLOTS && l < sizeof(replyMsg); slot++) {
+                const float ch = rli->sfAirtime.chPercent(slot, now);
+                const float tx = rli->sfAirtime.txPercent(slot, now);
+                if (!listed[slot] && ch < 0.05f && tx < 0.05f)
+                    continue;
+                if (slot == ::nexus::SfAirtime::UNKNOWN) // heard, but failed before its SF was known
+                    l += snprintf(replyMsg + l, sizeof(replyMsg) - l, "\n? ChU:%.1f%%", ch);
+                else {
+                    const uint8_t sf = slot + ::nexus::SfAirtime::SF_MIN;
+                    l += snprintf(replyMsg + l, sizeof(replyMsg) - l, "\nSF%u%s ChU:%.1f%% TxU:%.1f%%", (unsigned)sf,
+                                  sf == txSf ? "*" : "", ch, tx);
+                }
+            }
+        }
+    }
 #if (defined(USE_LR2021) || defined(ARCH_PORTDUINO)) && !RADIOLIB_EXCLUDE_LR2021
     else if (strcasecmp(cmd, "LR2021_SF") == 0 || strcasecmp(cmd, "MULTISF") == 0 ||
              strcasecmp(cmd, "MSF") == 0 || strncasecmp(cmd, "LR2021_SF ", 10) == 0 ||
@@ -2618,20 +2821,25 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
                 while (*val == ' ')
                     val++;
                 uint64_t bit = 0;
-                if (strncasecmp(what, "TRACE", 5) == 0 && (what[5] == '\0' || what[5] == ' '))
+                const char *whatName = nullptr; // canonical name: `what` also holds the ON/OFF token
+                if (strncasecmp(what, "TRACE", 5) == 0 && (what[5] == '\0' || what[5] == ' ')) {
                     bit = ::nexus::jen_core_policy::FEATURE_BLOCK_TRACE;
-                else if (strncasecmp(what, "PING", 4) == 0 && (what[4] == '\0' || what[4] == ' '))
+                    whatName = "TRACE";
+                } else if (strncasecmp(what, "PING", 4) == 0 && (what[4] == '\0' || what[4] == ' ')) {
                     bit = ::nexus::jen_core_policy::FEATURE_BLOCK_PING;
-                else if ((strncasecmp(what, "DISC", 4) == 0 && (what[4] == '\0' || what[4] == ' ')) ||
-                         (strncasecmp(what, "DISCOVERY", 9) == 0 && (what[9] == '\0' || what[9] == ' ')))
+                    whatName = "PING";
+                } else if ((strncasecmp(what, "DISC", 4) == 0 && (what[4] == '\0' || what[4] == ' ')) ||
+                           (strncasecmp(what, "DISCOVERY", 9) == 0 && (what[9] == '\0' || what[9] == ' '))) {
                     bit = ::nexus::jen_core_policy::FEATURE_BLOCK_DISC;
+                    whatName = "DISC";
+                }
                 if (!bit) {
                     snprintf(replyMsg, sizeof(replyMsg), "JT JENCORE: usage: BLOCK TRACE|PING|DISC ON|OFF");
                 } else if (strcasecmp(val, "ON") == 0 || strcasecmp(val, "OFF") == 0) {
                     const bool on = strcasecmp(val, "ON") == 0;
                     ::nexus::jen_core_policy::set(jp, bit, on);
                     const bool ok = jenCoreVault::savePolicy();
-                    snprintf(replyMsg, sizeof(replyMsg), "JT JENCORE: block %s %s (%s)", what, on ? "ON" : "OFF",
+                    snprintf(replyMsg, sizeof(replyMsg), "JT JENCORE: block %s %s (%s)", whatName, on ? "ON" : "OFF",
                              ok ? "saved" : "save failed");
                 } else {
                     snprintf(replyMsg, sizeof(replyMsg), "JT JENCORE: usage: BLOCK TRACE|PING|DISC ON|OFF");
@@ -3549,7 +3757,7 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
         // nRF52 / Adafruit_LittleFS: use the abstracted fsTotalBytes() /
         // fsUsedBytes() helpers from FSCommon.cpp so we get the same semantics
         // as the rest of the firmware (lfs_traverse-based used count, fail-safe
-        // "full" on error). The 12 KB warm-store ring at 0xEA000-0xED000 is
+        // "full" on error). The 4 KB Oxi Backup page at 0xEC000-0xED000 is
         // outside LittleFS and reported separately so operators see the total
         // reserved flash budget for the node.
         uint32_t total = (uint32_t)fsTotalBytes();
@@ -3558,7 +3766,7 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
         snprintf(replyMsg, sizeof(replyMsg),
                  "JT FS (nRF52):\n"
                  "  LittleFS: %uB / %uB (%uB free)\n"
-                 "  Warm ring: 12288B reserved (raw flash, 0xEA000-0xED000)",
+                 "  Oxi Backup: 4096B reserved (raw flash, 0xEC000-0xED000)",
                  used, total, free);
 #else
         snprintf(replyMsg, sizeof(replyMsg), "JT FS: N/A");
@@ -4662,6 +4870,87 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
             snprintf(replyMsg, sizeof(replyMsg), "JT: Node %08x not found", targetNum);
         }
     }
+    // OXIBACKUP (alias NBACKUP): node number, keys, owner, role, LoRa, channels and the Nexus vault in their own flash
+    // page outside LittleFS (src/mesh/OxiBackupStore.h), in OxiMesh's format. Written only here (NOW); restored at boot
+    // over a settings file that is missing or broken, or here (RESTORE CONFIRM, then a reboot).
+    else if (strcasecmp(cmd, "OXIBACKUP") == 0 || strncasecmp(cmd, "OXIBACKUP ", 10) == 0 || strcasecmp(cmd, "NBACKUP") == 0 ||
+             strncasecmp(cmd, "NBACKUP ", 8) == 0) {
+        char a1[12] = {0}, a2[12] = {0}, extra[2] = {0};
+        const int n = sscanf(skipToken(cmd), "%11s %11s %1s", a1, a2, extra);
+        const bool none = n <= 0, now = n == 1 && strcasecmp(a1, "NOW") == 0, restore = n == 1 && strcasecmp(a1, "RESTORE") == 0,
+                   confirm = n == 2 && strcasecmp(a1, "RESTORE") == 0 && strcasecmp(a2, "CONFIRM") == 0;
+        oxibackup::Backup *b = (none || restore || confirm) ? new (std::nothrow) oxibackup::Backup() : nullptr;
+        const oxibackup::Error err = b ? oxibackup::read(*b) : oxibackup::Error::None;
+        if (!oxibackup::supported()) {
+            snprintf(replyMsg, sizeof(replyMsg), "JT OXIBACKUP: no backup page on this board");
+        } else if (!(none || now || restore || confirm)) {
+            snprintf(replyMsg, sizeof(replyMsg), "JT OXIBACKUP: usage OXIBACKUP [NOW|RESTORE [CONFIRM]]");
+        } else if (now) {
+            uint32_t seq = 0;
+            size_t bytes = 0;
+            switch (oxibackup::writeNow(&seq, &bytes)) {
+            case oxibackup::WriteResult::Written:
+                snprintf(replyMsg, sizeof(replyMsg), "JT OXIBACKUP: #%u written (%u/4096 B)", (unsigned)seq, (unsigned)bytes);
+                break;
+            case oxibackup::WriteResult::Unchanged:
+                snprintf(replyMsg, sizeof(replyMsg), "JT OXIBACKUP: #%u already holds these settings, not rewritten",
+                         (unsigned)seq);
+                break;
+            case oxibackup::WriteResult::Frozen:
+                snprintf(replyMsg, sizeof(replyMsg), "JT OXIBACKUP: FREEZE is on, not written");
+                break;
+            case oxibackup::WriteResult::Locked:
+                snprintf(replyMsg, sizeof(replyMsg), "JT OXIBACKUP: encrypted storage is on, keys stay out of plain flash");
+                break;
+            case oxibackup::WriteResult::NoMemory:
+                snprintf(replyMsg, sizeof(replyMsg), "JT OXIBACKUP: 🔴 not written: out of memory");
+                break;
+            default:
+                snprintf(replyMsg, sizeof(replyMsg), "JT OXIBACKUP: 🔴 write failed (read-back did not match)");
+                break;
+            }
+        } else if (!b) {
+            snprintf(replyMsg, sizeof(replyMsg), "JT OXIBACKUP: 🔴 out of memory");
+        } else if (err != oxibackup::Error::None) {
+            snprintf(replyMsg, sizeof(replyMsg), "JT OXIBACKUP: no valid backup (%s)", oxibackup::errorName(err));
+        } else if (none) {
+            int w = snprintf(replyMsg, sizeof(replyMsg), "JT OXIBACKUP: #%u %u/4096 B\n!%08x [%s] key %s\n%u ch, %u bonds",
+                             (unsigned)b->sequence, (unsigned)b->bytes, (unsigned)b->nodeNum, b->owner.short_name,
+                             b->nodeMatchesKey() ? "ok" : "MISMATCH", (unsigned)b->channels.channels_count,
+                             (unsigned)(b->bondsLen >= 4 ? (b->bondsLen - 4) / 34 : 0));
+            auto add = [&](const char *fmt, auto... args) {
+                if (w >= 0 && (size_t)w < sizeof(replyMsg))
+                    w += snprintf(replyMsg + w, sizeof(replyMsg) - w, fmt, args...);
+            };
+            const uint32_t nexusVersion = b->nexusVaultVersion();
+            if (b->nexusLeftOut)
+                add("\n🔴 Nexus vault NOT KEPT (too large)");
+            else if (nexusVersion > 77)
+                add("\n🔴 Nexus vault v%u newer: not restored", (unsigned)nexusVersion);
+            else
+                add("\nNexus vault %u B", (unsigned)b->nexusLen);
+            if (b->oxiLen || b->oxiLeftOut)
+                add("\nOxi vault %u B (OxiMesh only)", (unsigned)b->oxiLen);
+            if (b->bondsLeftOut)
+                add("\n🔴 BLE bonds NOT KEPT (too many)");
+            if (b->fieldsDefaulted)
+                add("\n🔴 some settings restore as defaults");
+        } else if (restore) {
+            snprintf(replyMsg, sizeof(replyMsg),
+                     "JT OXIBACKUP: restore #%u (!%08x [%s], %u ch) over the\ncurrent settings and reboot? OXIBACKUP RESTORE "
+                     "CONFIRM",
+                     (unsigned)b->sequence, (unsigned)b->nodeNum, b->owner.short_name, (unsigned)b->channels.channels_count);
+        } else {
+            oxibackup::apply(*b, oxibackup::Parts::all());
+            const bool vault = b->nexusVaultVersion() <= 77 && oxibackup::restoreNexusVault(*b);
+            nodeDB->saveToDisk(SEGMENT_CONFIG | SEGMENT_CHANNELS | SEGMENT_DEVICESTATE);
+            snprintf(replyMsg, sizeof(replyMsg), "JT OXIBACKUP: #%u restored%s, rebooting", (unsigned)b->sequence,
+                     vault ? " with the Nexus vault" : "");
+            if (adminModule)
+                adminModule->reboot(5);
+        }
+        delete b;
+    }
     else if (strcasecmp(cmd, "BSAVE") == 0) {
         if (nodeDB->backupPreferences(meshtastic_AdminMessage_BackupLocation_FLASH)) {
             snprintf(replyMsg, sizeof(replyMsg), "JT: Config snapshot saved to Flash.");
@@ -4897,6 +5186,85 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
     }
     else if (strcasecmp(cmd, "ROLE") == 0) {
         snprintf(replyMsg, sizeof(replyMsg), "JT ROLE: %s (%u)", getRoleName(config.device.role), (uint32_t)config.device.role);
+    }
+    else if (strcasecmp(cmd, "SETROLESF") == 0 || strncasecmp(cmd, "SETROLESF ", 10) == 0 ||
+             strcasecmp(cmd, "SETREBROADCASTSF") == 0 || strncasecmp(cmd, "SETREBROADCASTSF ", 17) == 0) {
+        // Role / rebroadcast mode for other nodes' packets by the SF they were received on. Saved in vault v77
+        // unless RAM is given; OFF returns the SF to the general SETROLE / SETREBROADCAST setting.
+        const bool isRole = strncasecmp(cmd, "SETROLESF", 9) == 0;
+        const char *label = isRole ? "SETROLESF" : "SETREBROADCASTSF";
+        ::nexus::SfRelayPolicy &pol = ::nexus::sfRelayPolicy;
+        const char *p = skipToken(cmd);
+        if (*p == '\0') {
+            size_t l = snprintf(replyMsg, sizeof(replyMsg), "JT %s (base %s):", label,
+                                isRole ? sfRoleName(config.device.role) : sfModeName(config.device.rebroadcast_mode));
+            bool any = false;
+            for (uint8_t i = 0; i < ::nexus::SfRelayPolicy::COUNT && l < sizeof(replyMsg); i++) {
+                const uint8_t saved = isRole ? pol.savedRole[i] : pol.savedMode[i];
+                const uint8_t ram = isRole ? pol.ramRole[i] : pol.ramMode[i];
+                if (saved == ::nexus::SfRelayPolicy::UNSET && ram == ::nexus::SfRelayPolicy::UNSET)
+                    continue;
+                any = true;
+                const uint8_t sf = i + ::nexus::SfRelayPolicy::SF_MIN;
+                auto name = [&](uint8_t v) { return isRole ? sfRoleName(v) : sfModeName(v); };
+                if (ram == ::nexus::SfRelayPolicy::UNSET)
+                    l += snprintf(replyMsg + l, sizeof(replyMsg) - l, "\nSF%u %s (saved)", (unsigned)sf, name(saved));
+                else if (saved == ::nexus::SfRelayPolicy::UNSET)
+                    l += snprintf(replyMsg + l, sizeof(replyMsg) - l, "\nSF%u %s (RAM)", (unsigned)sf, name(ram));
+                else
+                    l += snprintf(replyMsg + l, sizeof(replyMsg) - l, "\nSF%u %s (RAM, saved %s)", (unsigned)sf, name(ram),
+                                  name(saved));
+            }
+            if (!any && l < sizeof(replyMsg))
+                snprintf(replyMsg + l, sizeof(replyMsg) - l, "\nno SF overrides");
+        } else {
+            char *end = nullptr;
+            const long sfl = strtol(p, &end, 10);
+            const char *arg = end;
+            while (*arg == ' ')
+                arg++;
+            char val[24] = {0};
+            size_t vi = 0;
+            while (arg[vi] && arg[vi] != ' ' && vi < sizeof(val) - 1) {
+                val[vi] = arg[vi];
+                vi++;
+            }
+            const char *rest = arg + vi;
+            while (*rest == ' ')
+                rest++;
+            const bool ram = strcasecmp(rest, "RAM") == 0;
+            uint8_t value = 0;
+            const bool parsed = isRole ? parseSfRole(val, value) : parseSfMode(val, value);
+            if (end == p || !::nexus::SfRelayPolicy::validSf((uint8_t)sfl) || (sfl < 0 || sfl > 255)) {
+                snprintf(replyMsg, sizeof(replyMsg), "JT %s: SF must be 5-12", label);
+            } else if (!parsed || (*rest && !ram)) {
+                snprintf(replyMsg, sizeof(replyMsg),
+                         isRole ? "JT: Usage SETROLESF <5-12> <CLIENT|MUTE|ROUTER|LATE|BASE|OFF> [RAM]"
+                                : "JT: Usage SETREBROADCASTSF <5-12> <ALL|ALL_SKIP|LOCAL|KNOWN|NONE|CORE|OFF> [RAM]");
+            } else {
+                const uint8_t sf = (uint8_t)sfl;
+                if (isRole)
+                    pol.setRole(sf, value, ram);
+                else
+                    pol.setMode(sf, value, ram);
+                const bool saved = ram || saveVault();
+                const uint8_t eff = isRole ? pol.role(sf) : pol.mode(sf);
+                size_t l = snprintf(replyMsg, sizeof(replyMsg), "JT %s: SF%u %s%s%s", label, (unsigned)sf,
+                                    eff == ::nexus::SfRelayPolicy::UNSET ? "general" : (isRole ? sfRoleName(eff) : sfModeName(eff)),
+                                    ram ? " (RAM)" : "", saved ? "" : " (vault save failed)");
+                // No Meshtastic packet arrives on an SF that is not the main one (or a Meshtastic TIER side)
+                bool meshtasticSf = sf == NexusTxHook::homeSf(router ? router->getInterface() : nullptr) &&
+                                    (!multiSFConfig.enabled || nexus::tierCarriesProtocol(multiSFConfig.main_protocol, nexus::TIER_MESHTASTIC));
+                for (uint8_t i = 0; multiSFConfig.enabled && i < multiSFConfig.side_count; i++)
+                    if (multiSFConfig.side[i].enabled && multiSFConfig.side[i].sf == sf &&
+                        nexus::tierCarriesProtocol(multiSFConfig.side[i].protocol, nexus::TIER_MESHTASTIC))
+                        meshtasticSf = true;
+                if (!meshtasticSf && l < sizeof(replyMsg))
+                    l += snprintf(replyMsg + l, sizeof(replyMsg) - l, "\nnote: no Meshtastic arrives on SF%u", (unsigned)sf);
+                if (!isRole && eff == meshtastic_Config_DeviceConfig_RebroadcastMode_KNOWN_ONLY && l < sizeof(replyMsg))
+                    snprintf(replyMsg + l, sizeof(replyMsg) - l, "\nKNOWN: unknown nodes on SF%u are not decoded either", (unsigned)sf);
+            }
+        }
     }
     else if (strncasecmp(cmd, "SETROLE ", 8) == 0) {
         const char *p = cmd + 8;
@@ -6096,7 +6464,8 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
             // (return; removed — see code review 1D comment above.)
         }
 
-        if (!securityReject) {
+        // A bit change already wrote its confirmation; only the overview path prints the table.
+        if (isOverview && !securityReject) {
         // Overview. Multiline, fits in NEXUS_MAX_REPLY (200 B). 6 bits + replay stats.
         // Mask line was removed (Nexus-28004, 2026-09-01) — per-bit on/off
         // below already encode the bitmask, no need to dump the raw hex too.
@@ -8157,6 +8526,7 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
                 int n = snprintf(smsg + off2, sizeof(smsg) - off2, "PS:");
                 if (n > 0 && (size_t)n < sizeof(smsg) - off2) off2 += n;
                 bool overflowed = false;
+                uint32_t rowsAdded = 0;
                 for (uint32_t k = 0; k < toShow && !overflowed; k++) {
                     int pct = (total > 0)
                               ? (int)((uint64_t)entries[k].pkts * 100u / total)
@@ -8173,12 +8543,10 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
                         break;
                     }
                     off2 += m;
+                    rowsAdded++;
                 }
                 smsg[off2] = '\0';
                 sendNexusStatusMessage(smsg);
-                // Count actual rows appended (loop ran k+1 times; subtract 1 if
-                // the last appended row was rejected for overflow).
-                uint32_t rowsAdded = overflowed ? (toShow > 0 ? toShow - 1 : 0) : toShow;
                 snprintf(replyMsg, sizeof(replyMsg),
                          "JT: Status sent (%u of %u active ports, %s)",
                          (unsigned)rowsAdded,
@@ -9227,6 +9595,34 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
             }
         }
     }
+    else if (strncasecmp(cmd, "TEXTSF ", 7) == 0) {
+        // TEXTSF <sf> <msg>: like TEXT (Ch 0), sent at <sf>
+        const char *p = cmd + 7;
+        while (*p == ' ') p++;
+        char *end = nullptr;
+        const long sf = strtol(p, &end, 10);
+        if (end == p || (*end != ' ' && *end != '\0'))
+            snprintf(replyMsg, sizeof(replyMsg), "JT: Usage TEXTSF <sf> <msg>");
+        else
+            sendTextOnSf((uint8_t)(sf < 0 || sf > 255 ? 0 : sf), 0, end, replyMsg, sizeof(replyMsg));
+    }
+    else if (strncasecmp(cmd, "TEXTCSF ", 8) == 0) {
+        // TEXTCSF <sf> <ch> <msg>: like TEXTC, sent at <sf>
+        const char *p = cmd + 8;
+        while (*p == ' ') p++;
+        char *end = nullptr;
+        const long sf = strtol(p, &end, 10);
+        const char *msgStart = nullptr;
+        int chIdx = -1;
+        if (end != p && *end == ' ')
+            chIdx = findChannelByNameOrIndex(end + 1, &msgStart);
+        if (end == p || *end != ' ')
+            snprintf(replyMsg, sizeof(replyMsg), "JT: Usage TEXTCSF <sf> <ch> <msg>");
+        else if (chIdx < 0)
+            snprintf(replyMsg, sizeof(replyMsg), "JT: Invalid channel");
+        else
+            sendTextOnSf((uint8_t)(sf < 0 || sf > 255 ? 0 : sf), chIdx, msgStart ? msgStart : "", replyMsg, sizeof(replyMsg));
+    }
     else if (strncasecmp(cmd, "TEXT ", 5) == 0) {
         const char *p = cmd + 5;
         while (*p == ' ') p++;
@@ -9426,6 +9822,63 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
             snprintf(replyMsg, sizeof(replyMsg), "JT: Usage - OWNER <short> <long>");
         }
     }
+    else if (strcasecmp(cmd, "BLE") == 0 || strncasecmp(cmd, "BLE ", 4) == 0) {
+#ifdef NEXUS_BLE_POWER_HELP
+        const char *p = skipToken(cmd);
+        char *end = nullptr;
+        const long dBm = strtol(p, &end, 10);
+        int applied = 0;
+        if (*p == '\0' || strcasecmp(p, "STATUS") == 0)
+            snprintf(replyMsg, sizeof(replyMsg), "JT BLE: tx=%d dBm", bleGetPower());
+        else if (end == p || *end != '\0' || !bleSetPower((int)dBm, applied))
+            snprintf(replyMsg, sizeof(replyMsg), "JT BLE: usage BLE [STATUS|dBm], dBm " NEXUS_BLE_POWER_HELP);
+        else
+            snprintf(replyMsg, sizeof(replyMsg), "JT BLE: tx=%d dBm applied (until reboot)", applied);
+#else
+        snprintf(replyMsg, sizeof(replyMsg), "JT BLE: no Bluetooth on this build");
+#endif
+    }
+    else if (strncasecmp(cmd, "TRACESF ", 8) == 0 || strcasecmp(cmd, "TRACESF") == 0) {
+        // TRACESF <sf> <node>: TRACE with the request sent at <sf> (pinned; the reply comes back as TRACE's)
+        const char *p = skipToken(cmd);
+        char *end = nullptr;
+        const long sf = strtol(p, &end, 10);
+        const char *target = end;
+        while (*target == ' ')
+            target++;
+        const uint8_t minSf = (radioType == RF95_RADIO) ? 6 : 5;
+        const uint32_t targetId = (end != p && *target) ? findNodeByShortNameOrHex(target) : 0;
+        if (end == p || !*target) {
+            snprintf(replyMsg, sizeof(replyMsg), "JT: Usage TRACESF <%u-12> <node|!id>", (unsigned)minSf);
+        } else if (sf < minSf || sf > 12) {
+            snprintf(replyMsg, sizeof(replyMsg), "JT: SF must be %u-12 on this radio", (unsigned)minSf);
+        } else if (targetId == 0 || !traceRouteModule) {
+            snprintf(replyMsg, sizeof(replyMsg), "JT: Invalid trace target '%s'", target);
+        } else if (trace_active) {
+            snprintf(replyMsg, sizeof(replyMsg), "JT: Trace busy. Try again.");
+        } else {
+            trace_active = true;
+            trace_start_time = Time::getMillis();
+            trace_reply_to = isDM ? mp.from : 0xFFFFFFFF;
+            trace_reply_channel = mp.channel;
+            traceReply = {isDM ? mp.from : 0xFFFFFFFF, mp.channel, replyId, toPhoneOnly, toPhoneOnly || !isDM};
+            traceRouteModule->setNexusTraceCallback(onNexusTraceResult);
+            if (traceRouteModule->startTraceRoute(targetId)) {
+                uint8_t sync = 0;
+                int8_t pwr = 0x7F;
+                const bool tierHeard = meshtasticTxForSf((uint8_t)sf, sync, pwr);
+                // Queued but not sent yet: pin it before the radio picks it up
+                NexusTxHook::setOverride(traceRouteModule->getTracingRequestId(), (uint8_t)sf, pwr, sync, true);
+                snprintf(replyMsg, sizeof(replyMsg), "JT: Starting trace to !%08x on SF%u...%s", targetId, (unsigned)sf,
+                         tierHeard ? "" : "\nnote: no Meshtastic tier on that SF, main syncword");
+            } else {
+                trace_active = false;
+                trace_reply_to = 0;
+                traceRouteModule->setNexusTraceCallback(nullptr);
+                snprintf(replyMsg, sizeof(replyMsg), "JT: Trace failed to start");
+            }
+        }
+    }
     else if (strncasecmp(cmd, "TRACE ", 6) == 0 || strncasecmp(cmd, "TR ", 3) == 0) {
         const char *target = cmd + (strncasecmp(cmd, "TR ", 3) == 0 ? 3 : 6);
         while (*target == ' ') target++;
@@ -9477,8 +9930,8 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
             snprintf(replyMsg, sizeof(replyMsg), "JT: Invalid trace target '%s'", target);
         }
     }
-    else if (strncasecmp(cmd, "GROUP ", 6) == 0) {
-        const char *p = cmd + 6;
+    else if (strncasecmp(cmd, "GROUP ", 6) == 0 || strcasecmp(cmd, "GROUP") == 0) {
+        const char *p = cmd + 5;
         while (*p == ' ') p++;
 
         if (strncasecmp(p, "ADD ", 4) == 0) {
@@ -9558,6 +10011,9 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
         else if (strcasecmp(p, "LIST") == 0 || *p == '\0') {
             snprintf(replyMsg, sizeof(replyMsg), "JT Groups: [%s] [%s] [%s] [%s]",
                      nexus_groups[0], nexus_groups[1], nexus_groups[2], nexus_groups[3]);
+        }
+        else {
+            snprintf(replyMsg, sizeof(replyMsg), "JT GROUP: unknown '%.30s'. Use ADD <name>|REM <name>|CLEAR|LIST", p);
         }
     }
     else if (strncasecmp(cmd, "CRON ", 5) == 0 || strcasecmp(cmd, "CRON") == 0) {
@@ -9695,6 +10151,7 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
         } else if (strcasecmp(sub, "TEXT") == 0) {
             startPaging(mp.to == myNodeInfo.my_node_num ? mp.from : 0xFFFFFFFF, mp.channel, replyId, "Help TEXT/SEND");
             appendPaging("TEXTC <ch> <msg>: Standard on ch.\n");
+            appendPaging("TEXTSF <sf> <msg> / TEXTCSF <sf> <ch> <msg>: TEXT / TEXTC sent at <sf>.\nTRACESF <sf> <node>: TRACE sent at <sf>.\n");
             appendPaging("DM [!id|name] [msg]: Direct message.");
             snprintf(replyMsg, sizeof(replyMsg), "JT: Paging TEXT/SEND help...");
         } else if (strcasecmp(sub, "FW") == 0) {
@@ -9714,14 +10171,17 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
             appendPaging("Bulk: SETHEX [hex] | SETHEXOUT [hex]");
             snprintf(replyMsg, sizeof(replyMsg), "JT: Paging FIREWALL help...");
         } else if (strcasecmp(sub, "FEATURES") == 0) {
-            // Nexus v66: FEATURES help. Five bits today (FORWARD_OPAQUE_TO_PHONE,
-            // FORWARD_FOREIGN_PKI_TO_PHONE, DISABLE_AGC_RESET, RAW_TUNNEL_TO_PHONE, LATEBASE). RAM-only — persist via /nexus SAVE.
+            // Nexus v66: FEATURES help. Seven bits today (FORWARD_OPAQUE_TO_PHONE, FORWARD_FOREIGN_PKI_TO_PHONE,
+            // DISABLE_AGC_RESET, RAW_TUNNEL_TO_PHONE, LATEBASE, BASEFILL, BASEEARLY). RAM-only — persist via /nexus SAVE.
             startPaging(mp.to == myNodeInfo.my_node_num ? mp.from : 0xFFFFFFFF, mp.channel, replyId, "Help FEATURES");
             appendPaging("Usage: FEATURES [LIST]                  -> Show mask + named bits ON/OFF\n");
             appendPaging("Usage: FEATURES OFF                     -> Clear all bits\n");
             appendPaging("Usage: FEATURES <hex>|0x<hex>           -> Set mask directly (uint64)\n");
             appendPaging("Usage: FEATURES <NAME> [ON|OFF]         -> Toggle named bit (default ON)\n");
             appendPaging("Names: FORWARD_OPAQUE_TO_PHONE (alias OPAQUE), FORWARD_FOREIGN_PKI_TO_PHONE (alias PKI), DISABLE_AGC_RESET (alias AGC), RAW_TUNNEL_TO_PHONE (alias RAW_TUNNEL/RAW), LATEBASE (alias LB)\n");
+            appendPaging("CLIENT_BASE: LATEBASE = favorites' relays late; BASEFILL (alias BFILL) = relay broadcasts late "
+                         "instead of canceling while a fresh direct-neighbor favorite may have missed them; BASEEARLY "
+                         "(alias BEARLY) = relay a favorite's directly heard packet in the router window\n");
             appendPaging("Persistence: RAM-only. /nexus SAVE to write features_mask to /nexus.bin vault.");
             snprintf(replyMsg, sizeof(replyMsg), "JT: Paging FEATURES help...");
         } else if (strcasecmp(sub, "SIGINT") == 0 || strcasecmp(sub, "SCAN") == 0) {
@@ -9735,6 +10195,7 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
         } else if (strcasecmp(sub, "ADMIN") == 0 || strcasecmp(sub, "SYSTEM") == 0) {
             startPaging(mp.to == myNodeInfo.my_node_num ? mp.from : 0xFFFFFFFF, mp.channel, replyId, "Help ADMIN/SYS");
             appendPaging("SKEY [1|2] [Key]: Dynamic keys.\nSETROLE <role> [RAM].\nVOLT <1..4> ...\nSETPOWER <dBm>.\n");
+            appendPaging("SETROLESF <5-12> <CLIENT|MUTE|ROUTER|LATE|BASE|OFF> [RAM]: relay role per SF.\nSETREBROADCASTSF <5-12> <ALL|ALL_SKIP|LOCAL|KNOWN|NONE|CORE|OFF> [RAM]: relay mode per SF. Bare: list.\nBLE [STATUS|dBm]: Bluetooth TX power until reboot.\nOXIBACKUP [NOW|RESTORE [CONFIRM]]: identity/settings backup page (nRF52).\n");
             appendPaging("SETCHNAME <idx> <name>.\nSETCHPSK <idx> <psk>.\nADDCH <name> [psk].\nDELCH <idx>.\nSAVE/LOAD: Vault management.\n");
             appendPaging("SYS: Core health.\nHW: Radio/Clock info.\nTELEMETRY: Power/Env report.\nUTIL: Ch/TX airtime.\nWIFIOTA: ESP32 OTA loader info (project, version, IDF, SHA256, built).\nMCUINFO: MCU identity + runtime state (chip, flash, heap, MAC/DeviceID, up-time).\nSENSORS: I2C devices detected at boot + live power/env/values + GPS.");
             snprintf(replyMsg, sizeof(replyMsg), "JT: Paging ADMIN/SYS help...");
@@ -9778,6 +10239,7 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
             appendPaging("  MADRID (LR2021): SF5 RNode main, SF6/7 Meshtastic, SF8 MeshCore, 869.618/BW62.5/CR5.\n");
             appendPaging("  Protos: MESHTASTIC, RNODE, MESHCORE, DOUBLESHARED (RNode+MeshCore), TRIPLESHARED (all 3).\n");
             appendPaging("  TX <slot>: choose the Meshtastic TX side (1=SF6, 2=SF7).\n");
+            appendPaging("  CHUTIL (or TIER CHUTIL): ChU (60 s) / TxU (1 h) per SF, * = TX SF, ? = SF unknown.\n");
             appendPaging("  No SPLIT frequency required; /nexus SAVE persists vault v70.");
             snprintf(replyMsg, sizeof(replyMsg), "JT: Paging TIER help...");
         } else if (strcasecmp(sub, "APC") == 0) {
@@ -10433,7 +10895,9 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
                 memset(cmdBuf.pbuf, 0, sizeof(cmdBuf.pbuf));
 
                 if (!headerStarted) {
-                     snprintf(replyMsg, sizeof(replyMsg), all ? "JT: Watchlist empty or no packets." : "JT: Node not in watchlist.");
+                    // Keep "No packets seen from ..." written by the loop.
+                    if (replyMsg[0] == '\0')
+                        snprintf(replyMsg, sizeof(replyMsg), all ? "JT: Watchlist empty or no packets." : "JT: Node not in watchlist.");
                 } else {
                     snprintf(replyMsg, sizeof(replyMsg), "JT: Sending paged stats%s...", all ? " for all" : "");
                 }
@@ -10467,6 +10931,9 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
                 tp->decoded.payload.size = 0; // Standard Traceroute Start
                 if (service) service->sendToMesh(tp);
                 snprintf(replyMsg, sizeof(replyMsg), "JT: NETSCAN started. Collecting for 60s...");
+            } else {
+                netscan_active = false; // nothing was sent: do not block the next NETSCAN for 60 s
+                snprintf(replyMsg, sizeof(replyMsg), "JT: NETSCAN failed: radio queue full, try again.");
             }
         }
     }
@@ -10527,8 +10994,12 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
 
                     LOG_INFO("Nexus: ClientScan initialized for ID !%08x (%us)", (unsigned int)clientscan_target_id, (unsigned int)duration);
 
-                    // We don't want handleNexusCommand to send another reply
+                    // The trigger packet above is the reply; do not send another.
                     replyMsg[0] = '\0';
+                    replySuppressed = true;
+                } else {
+                    clientscan_active = false; // nothing was sent: do not block the next CLIENTSCAN
+                    snprintf(replyMsg, sizeof(replyMsg), "JT: CLIENTSCAN failed: radio queue full, try again.");
                 }
             } else {
                 snprintf(replyMsg, sizeof(replyMsg), "JT: Invalid ClientScan duration (1-600s)");
@@ -10743,23 +11214,31 @@ if (strncasecmp(p, "DEDUP_INT ", 10) == 0) mc.payload_variant.traffic_management
 
             size_t len = strlen(input);
             bool success = false;
+            // Decode into a scratch key and store it only if it is valid: a bad
+            // hex digit or a short base64 string must not change the stored key.
+            uint8_t key[32] = {0};
 
             if (len == 64) {
                 // Hex path
-                for (int i = 0; i < 32; i++) {
-                    char byteStr[3] = { input[i*2], input[i*2+1], '\0' };
-                    nexus_secondary_keys[idx - 1][i] = (uint8_t)strtoul(byteStr, NULL, 16);
-                }
                 success = true;
+                for (int i = 0; i < 32 && success; i++) {
+                    if (!isxdigit((unsigned char)input[i * 2]) || !isxdigit((unsigned char)input[i * 2 + 1])) {
+                        success = false;
+                        break;
+                    }
+                    char byteStr[3] = { input[i*2], input[i*2+1], '\0' };
+                    key[i] = (uint8_t)strtoul(byteStr, NULL, 16);
+                }
             } else {
                 // Base64 path
                 size_t written = 0;
-                if (nexus_base64_decode(nexus_secondary_keys[idx - 1], 32, &written, input) == 0 && written == 32) {
+                if (nexus_base64_decode(key, sizeof(key), &written, input) == 0 && written == 32) {
                     success = true;
                 }
             }
 
             if (success) {
+                memcpy(nexus_secondary_keys[idx - 1], key, 32);
                 // saveVault();
                 snprintf(replyMsg, sizeof(replyMsg), "JT: SKEY %d updated.", idx);
             } else {
@@ -11120,7 +11599,7 @@ if (strncasecmp(p, "DEDUP_INT ", 10) == 0) mc.payload_variant.traffic_management
             trustedEmoji = "📄";
         }
 
-        char matchLabel[24];
+        char matchLabel[24] = {0};
         bool trustedMatch = false;
         if (nexusModule)
             trustedMatch = nexusModule->verifyTrustedSignature(&mp, matchLabel, sizeof(matchLabel));
@@ -11152,8 +11631,8 @@ if (strncasecmp(p, "DEDUP_INT ", 10) == 0) mc.payload_variant.traffic_management
         const char *prefixEmoji;
         if (strcmp(upstreamEmoji, "\xE2\x9C\x85") == 0) // ✅
             prefixEmoji = "\xE2\x9C\x85";                // ✅
-        else if (strcmp(upstreamEmoji, "\xE2\x9D\x8C") == 0) // 🚫
-            prefixEmoji = "\xE2\x9D\x8C";                // 🚫
+        else if (strcmp(upstreamEmoji, "🚫") == 0)
+            prefixEmoji = "🚫"; // was compared against ❌ (E2 9D 8C), never matched
         else
             prefixEmoji = "\xF0\x9F\x93\x84";             // 📄
 
@@ -11200,13 +11679,25 @@ if (strncasecmp(p, "DEDUP_INT ", 10) == 0) mc.payload_variant.traffic_management
             snprintf(replyMsg, sizeof(replyMsg), "JT: Unknown command '%s'", cmd);
         }
     }
+}
 
+// Sends whatever the chain left in replyMsg. Every command answers: an arm that
+// produced nothing gets a generic reply instead of silence. Arms that already
+// sent their reply themselves (nested dispatch, CLIENTSCAN) set replySuppressed.
+void NexusModule::finishNexusCommandReply(const meshtastic_MeshPacket &mp, const char *cmd, uint32_t replyId, bool toPhoneOnly,
+                                          bool isDM, unsigned pagingGenerationBefore)
+{
+    char (&replyMsg)[NEXUS_MAX_REPLY] = this->replyMsg;
+    if (replySuppressed)
+        return;
     if (pagingRendering || pagingGeneration != pagingGenerationBefore) {
         pagingWindow.finish(paging_buf);
         paging_ptr = pagingWindow.size();
     }
     if (pagingRendering)
         return;
+    if (replyMsg[0] == '\0' && pagingGeneration == pagingGenerationBefore)
+        snprintf(replyMsg, sizeof(replyMsg), "JT: '%.40s' gave no reply (bad arguments? try HELP)", cmd);
 
     // 2026-08-17 (Nexus-28001): prepend a signature-state emoji to every reply as a debug
     // indicator. 2026-08-23 (Nexus-28002): expanded from 3 to 4 states — the 'signed & verified'

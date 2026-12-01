@@ -1,3 +1,4 @@
+#include "NexusSfRelay.h"
 #include "NextHopRouter.h"
 #include "Default.h"
 #include "MeshTypes.h"
@@ -48,8 +49,8 @@ bool NextHopRouter::relayOpaquePacket(const meshtastic_MeshPacket *p)
 {
     // Opaque traffic never reaches PacketHistory, NodeDB, modules, phone, or ACK handling (a PKI DM still
     // goes to MQTT). Relay only from the immutable outer routing header and let hop exhaustion bound it.
-    const auto mode = config.device.rebroadcast_mode;
-    if (!iface || isToUs(p) || isFromUs(p) || p->id == 0 || p->hop_limit == 0 || !isRebroadcaster() || owner.is_licensed ||
+    const auto mode = nexus::relayModeFor(p); // by the SF it came in on (SETREBROADCASTSF)
+    if (!iface || isToUs(p) || isFromUs(p) || p->id == 0 || p->hop_limit == 0 || !nexus::relaysPacket(p) || owner.is_licensed ||
         !IS_ONE_OF(mode, meshtastic_Config_DeviceConfig_RebroadcastMode_ALL,
                    meshtastic_Config_DeviceConfig_RebroadcastMode_ALL_SKIP_DECODING,
                    meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY,
@@ -66,6 +67,16 @@ bool NextHopRouter::relayOpaquePacket(const meshtastic_MeshPacket *p)
         !(p->channel == 0 && !isBroadcast(p->to) &&
           (nodeInfoLiteHasUser(nodeDB->getMeshNode(p->from)) || nodeInfoLiteHasUser(nodeDB->getMeshNode(p->to)))))
         return false;
+
+    // A packet we already received intact (it is in PacketHistory) can come back as a copy that no longer decodes:
+    // corrupted past the CRC, or truncated by a relay. Relaying it would put a second copy on air - with a new,
+    // valid CRC, so the rest of the mesh takes it as clean. Read-only lookup: opaque traffic still never enters
+    // PacketHistory. Foreign-network traffic, which we never decoded, is still relayed.
+    if (wasSeenRecently(p, false)) {
+        LOG_DEBUG("Opaque relay skipped: 0x%08x from 0x%08x was already received intact, this copy is damaged", p->id,
+                  getFrom(p));
+        return false;
+    }
 
     // Dedup opaque relays. Opaque frames deliberately never enter PacketHistory (so unauthenticated
     // traffic can't influence routing/ACK/next-hop) - but with NO dedup at all, a dense mesh re-relays
@@ -285,7 +296,7 @@ bool NextHopRouter::perhapsRebroadcast(const meshtastic_MeshPacket *p)
     // Allow rebroadcast if hop_limit > 0 OR if we're exhausting hops (which sets hop_limit = 0 but still needs one relay)
     if (!isToUs(p) && !isFromUs(p) && (p->hop_limit > 0 || exhaustHops)) {
         if (p->id != 0) {
-            if (isRebroadcaster()) {
+            if (nexus::relaysPacket(p)) { // role / mode by the SF it came in on (SETROLESF, SETREBROADCASTSF)
                 // NOTE: this is a self-identity match (is the addressed next_hop OUR last byte?), so it
                 // cannot be hardened with resolveLastByte() - a remote node that legitimately shares our
                 // last byte will also match here and rebroadcast. That residual collision needs a wider
@@ -318,6 +329,14 @@ bool NextHopRouter::perhapsRebroadcast(const meshtastic_MeshPacket *p)
 #if USERPREFS_EVENT_MODE
                     capEventRelayHops(tosend);
 #endif
+
+                    // A damaged copy of this packet that arrived first can still be queued as an opaque relay
+                    // (relayed relays are deduped, so a queued packet with this id is that copy). Drop it: one relay
+                    // per packet, and the two would share - and the first to finish clear - this id's TX override.
+                    if (findInTxQueue(getFrom(p), p->id)) {
+                        LOG_DEBUG("Drop queued opaque copy of 0x%08x, the intact packet arrived", p->id);
+                        cancelSending(getFrom(p), p->id);
+                    }
 
                     ErrorCode res =
                         (p->next_hop == NO_NEXT_HOP_PREFERENCE) ? FloodingRouter::send(tosend) : NextHopRouter::send(tosend);

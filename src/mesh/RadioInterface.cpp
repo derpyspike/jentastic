@@ -1,3 +1,4 @@
+#include "NexusSfRelay.h"
 #include "RadioInterface.h"
 #include "Channels.h"
 #include "DisplayFormatters.h"
@@ -935,21 +936,30 @@ bool RadioInterface::shouldRebroadcastEarlyLikeRouter(meshtastic_MeshPacket *p)
         if (meshtastic::nexusModule->t_m == 2) return false; 
     }
 
-    // If we are a ROUTER, we always rebroadcast early
-    if (config.device.role == meshtastic_Config_DeviceConfig_Role_ROUTER) {
+    // If we are a ROUTER (for the SF this packet came in on: SETROLESF), we always rebroadcast early
+    if (nexus::relayRoleFor(p) == meshtastic_Config_DeviceConfig_Role_ROUTER) {
         return true;
     }
+
+    if (baseRelaysFavoriteEarly(p)) {
+        return true;
+    }
+
+    return false;
+}
+
+bool RadioInterface::baseRelaysFavoriteEarly(const meshtastic_MeshPacket *p)
+{
+    // Nexus BASEEARLY feature bit, off by default
+    if (!meshtastic::nexusFeatureOn(meshtastic::FEATURE_BASEEARLY))
+        return false;
 
     // CLIENT_BASE always relays its favorites' packets, so relaying one heard directly early costs no extra airtime.
     // A favorite that hears only the base needs that relay as its implicit ACK before its retransmissions run out.
     // Ask the packet history, not the queued copy: our copy's hops no longer show how the packet reached us
     // (a favorite router's relay keeps its hop_limit, event mode caps hop_start).
-    if (config.device.role == meshtastic_Config_DeviceConfig_Role_CLIENT_BASE && nodeDB && router &&
-        nodeDB->isFavorite(p->from) && router->wasHeardFromSender(p->id, p->from)) {
-        return true;
-    }
-
-    return false;
+    return nexus::relayRoleFor(p) == meshtastic_Config_DeviceConfig_Role_CLIENT_BASE && nodeDB && router &&
+           nodeDB->isFavorite(p->from) && router->wasHeardFromSender(p->id, p->from);
 }
 
 /** The delay to use when we want to flood a message */
@@ -1792,4 +1802,12 @@ size_t RadioInterface::encodeRadioBuffer(meshtastic_MeshPacket *p)
     memcpy(radioBuffer.payload, p->encrypted.bytes, payloadLen);
 
     return payloadLen + sizeof(PacketHeader);
+}
+
+uint8_t RadioInterface::rxSfTierFor(uint8_t detector)
+{
+    // TIER off (or a radio without it): tier 0. SPLIT's side detectors still report their real SF.
+    const bool tierOn = meshtastic::nexusModule && meshtastic::nexusModule->multiSFConfig.enabled;
+    const uint8_t tier = tierOn ? (uint8_t)(detector & 0x0F) : 0;
+    return (uint8_t)((sfForRxDetector(detector) & 0x0F) | (tier << 4));
 }

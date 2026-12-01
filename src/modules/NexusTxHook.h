@@ -15,6 +15,9 @@ struct NexusTxOverride {
     int8_t power = 0x7F; // 0x7F = no power override
     uint8_t syncword = 0;  // 0 = leave the main syncword unchanged
     bool isFastPath = true; // true = same freq/bw/cr, only SF/power switch
+    // Chosen for this packet on purpose (TEXTSF, TIER same-tier reply): TIER's channel tagging
+    // leaves it alone, and a want_ack packet keeps it for its retransmissions.
+    bool pinned = false;
     uint32_t setAt = 0; // millis() at last claim/update, for LRU eviction when every slot is in use
 };
 
@@ -28,7 +31,13 @@ class NexusTxHook : public RadioTxHook
     bool holdsRadio(const meshtastic_MeshPacket *p) override;
     void packetReleased(RadioInterface *iface, const meshtastic_MeshPacket *p) override;
 
-    static void setOverride(PacketId id, uint8_t sf, int8_t power = 0x7F, uint8_t syncword = 0);
+    static void setOverride(PacketId id, uint8_t sf, int8_t power = 0x7F, uint8_t syncword = 0, bool pinned = false);
+    static bool isPinned(PacketId id);
+    /// The configured main SF, even while the radio is switched to another SF for a packet waiting to go out
+    /// (getSF() then reports the switched one). Compare received / tier SFs against this, never against getSF().
+    static uint8_t homeSf(RadioInterface *iface);
+    /// A pinned override outlives its first TX by at most this long (retransmissions)
+    static constexpr uint32_t PINNED_TTL_MS = 120000;
     static void setOverrideFull(PacketId id, uint8_t sf, uint16_t bw, uint8_t cr, float freq, int8_t power = 0x7F,
                                 uint8_t syncword = 0);
     static bool hasOverride(PacketId id);
