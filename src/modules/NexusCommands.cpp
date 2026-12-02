@@ -3783,7 +3783,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         } else if (strncasecmp(sub, "TEST", 4) == 0 && (sub[4] == '\0' || sub[4] == ' ')) {
             ::nexus::extstorage::selfTest(skipToken(sub), replyMsg, sizeof(replyMsg));
         } else {
-            snprintf(replyMsg, sizeof(replyMsg), "JT EXT: EXT [STATUS|FORMAT ext|secondary|all|TEST ext|secondary]");
+            snprintf(replyMsg, sizeof(replyMsg), "JT EXT: EXT [STATUS|FORMAT ota|ext|secondary|all|TEST ext|secondary]");
         }
     }
 #endif

@@ -6,6 +6,7 @@
 #if NEXUS_ENABLE_EXTERNAL_FLASH && defined(ARCH_NRF52)
 
 #include "ExternalFlash.h"
+#include "NexusExtLayout.h"
 #include "UptimeClock.h"
 #include "concurrency/Lock.h"
 #include "concurrency/LockGuard.h"
@@ -23,7 +24,6 @@ namespace
 constexpr uint32_t BLOCK_SIZE = 4096;
 constexpr uint32_t PROG_SIZE = 256;
 constexpr uint32_t READ_SIZE = 16;
-constexpr uint32_t EXT_BYTES = 512u * 1024;
 constexpr uint8_t ERASE_BLOCKS_PER_STEP = 2;
 constexpr uint32_t PROBE_RETRY_MS = 30000;
 
@@ -40,11 +40,16 @@ struct Partition {
     bool eraseSuppressed;
     uint32_t eraseNext;
     uint32_t eraseTotal;
+    bool raw;            // OxiOTA: no LittleFS, just the 16-byte header (NexusExtLayout.h)
+    uint32_t otaVersion; // header fields while raw and READY
+    uint32_t otaLength;
 };
 
-Partition parts[2] = {
-    {"ext", 0, 0, {}, {}, ST_UNCHECKED, false, false, 0, 0},
-    {"sec", 0, 0, {}, {}, ST_UNCHECKED, false, false, 0, 0},
+constexpr uint8_t OTA = 0, EXT = 1, SEC = 2;
+Partition parts[3] = {
+    {"ota", 0, 0, {}, {}, ST_UNCHECKED, false, false, 0, 0, true, 0, 0},
+    {"ext", 0, 0, {}, {}, ST_UNCHECKED, false, false, 0, 0, false, 0, 0},
+    {"sec", 0, 0, {}, {}, ST_UNCHECKED, false, false, 0, 0, false, 0, 0},
 };
 
 bool started = false;
@@ -93,11 +98,13 @@ int fsSync(const struct lfs_config *) { return 0; }
 
 void initPartitions()
 {
-    const uint32_t cap = extflash::capacity();
-    parts[0].base = 0;
-    parts[0].bytes = cap < EXT_BYTES ? cap : EXT_BYTES;
-    parts[1].base = parts[0].bytes;
-    parts[1].bytes = cap > parts[0].bytes ? cap - parts[0].bytes : 0;
+    const extlayout::Layout layout = extlayout::layoutFor(extflash::capacity());
+    parts[OTA].base = 0;
+    parts[OTA].bytes = layout.otaBytes;
+    parts[EXT].base = layout.otaBytes;
+    parts[EXT].bytes = layout.extBytes;
+    parts[SEC].base = layout.otaBytes + layout.extBytes;
+    parts[SEC].bytes = layout.secBytes;
 
     for (auto &p : parts) {
         if (p.mounted) {
@@ -122,7 +129,8 @@ void initPartitions()
         p.eraseSuppressed = false;
         p.eraseNext = 0;
         p.eraseTotal = p.cfg.block_count;
-        p.state = (p.cfg.block_count >= 8) ? ST_UNCHECKED : ST_DISABLED;
+        p.otaVersion = p.otaLength = 0;
+        p.state = (p.cfg.block_count >= (p.raw ? 1u : 8u)) ? ST_UNCHECKED : ST_DISABLED;
     }
 }
 
@@ -146,8 +154,48 @@ bool ensureProbe()
     return true;
 }
 
+// OxiOTA: a valid header is READY, a blank one gets "OxiOTA" v0 length 0, anything else is left alone.
+bool writeOtaHeader(Partition &p)
+{
+    uint8_t head[extlayout::OTA_HEADER_LEN] __attribute__((aligned(4)));
+    uint8_t back[extlayout::OTA_HEADER_LEN] __attribute__((aligned(4)));
+    extlayout::encodeOtaHeader(0, 0, head);
+    if (!extflash::program(p.base, head, sizeof(head)) || !extflash::read(p.base, back, sizeof(back)) ||
+        extlayout::parseOtaHeader(back, &p.otaVersion, &p.otaLength) != extlayout::OtaHeader::Valid) {
+        p.state = ST_CORRUPT;
+        LOG_WARN("ExtStorage: ota header write failed");
+        return false;
+    }
+    p.state = ST_READY;
+    LOG_INFO("ExtStorage: ota header written (v0, %luKB)", (unsigned long)(p.bytes / 1024));
+    return true;
+}
+
+void checkOta(Partition &p)
+{
+    uint8_t head[extlayout::OTA_HEADER_LEN] __attribute__((aligned(4)));
+    if (!extflash::read(p.base, head, sizeof(head)))
+        return; // stay UNCHECKED and retry
+    switch (extlayout::parseOtaHeader(head, &p.otaVersion, &p.otaLength)) {
+    case extlayout::OtaHeader::Valid:
+        p.state = ST_READY;
+        break;
+    case extlayout::OtaHeader::Blank:
+        (void)writeOtaHeader(p);
+        break;
+    default:
+        p.state = ST_CORRUPT;
+        LOG_WARN("ExtStorage: ota has no OxiOTA header and is not blank");
+        break;
+    }
+}
+
 void checkPartition(Partition &p)
 {
+    if (p.raw) {
+        checkOta(p);
+        return;
+    }
     if (lfs_mount(&p.lfs, &p.cfg) == 0) {
         p.mounted = true;
         p.state = ST_READY;
@@ -190,6 +238,10 @@ void eraseStep(Partition &p)
 
 void doFormat(Partition &p)
 {
+    if (p.raw) {
+        (void)writeOtaHeader(p);
+        return;
+    }
     p.eraseSuppressed = true;
     int err = lfs_format(&p.lfs, &p.cfg);
     p.eraseSuppressed = false;
@@ -254,6 +306,11 @@ void appendPartitionStatus(char *out, size_t cap, size_t &pos, Partition &p)
 {
     switch (p.state) {
     case ST_READY: {
+        if (p.raw) {
+            appendf(out, cap, pos, "%s: OxiOTA v%lu len %lu T:%luKB\n", p.name, (unsigned long)p.otaVersion,
+                    (unsigned long)p.otaLength, (unsigned long)(p.bytes / 1024));
+            break;
+        }
         const uint32_t totalKB = p.bytes / 1024;
         const uint32_t usedKB = usedBytes(p, "/") / 1024;
         const uint32_t freeKB = totalKB > usedKB ? totalKB - usedKB : 0;
@@ -284,9 +341,11 @@ void appendPartitionStatus(char *out, size_t cap, size_t &pos, Partition &p)
 int partitionIndex(const char *which)
 {
     if (!which || !*which || strcasecmp(which, "ext") == 0)
-        return 0;
+        return EXT;
     if (strcasecmp(which, "secondary") == 0 || strcasecmp(which, "sec") == 0)
-        return 1;
+        return SEC;
+    if (strcasecmp(which, "ota") == 0)
+        return OTA;
     return -1;
 }
 
@@ -363,11 +422,11 @@ void format(const char *which, char *out, size_t cap)
     const bool all = !which || !*which || strcasecmp(which, "all") == 0 || strcasecmp(which, "both") == 0;
     const int idx = all ? -1 : partitionIndex(which);
     if (!all && idx < 0) {
-        snprintf(out, cap, "JT EXT: FORMAT ext|secondary|all");
+        snprintf(out, cap, "JT EXT: FORMAT ota|ext|secondary|all");
         return;
     }
 
-    for (uint8_t i = 0; i < 2; i++) {
+    for (uint8_t i = 0; i < 3; i++) {
         if (!all && idx != (int)i)
             continue;
         Partition &p = parts[i];
@@ -383,7 +442,7 @@ void format(const char *which, char *out, size_t cap)
         p.eraseSuppressed = false;
     }
 
-    snprintf(out, cap, "JT EXT: formatting %s (EXT shows progress)", all ? "ext+secondary" : parts[idx].name);
+    snprintf(out, cap, "JT EXT: formatting %s (EXT shows progress)", all ? "ota+ext+secondary" : parts[idx].name);
 }
 
 void selfTest(const char *which, char *out, size_t cap)
@@ -395,7 +454,7 @@ void selfTest(const char *which, char *out, size_t cap)
     }
 
     const int idx = partitionIndex(which);
-    if (idx < 0) {
+    if (idx < 0 || parts[idx].raw) {
         snprintf(out, cap, "JT EXT: TEST [ext|secondary]");
         return;
     }
