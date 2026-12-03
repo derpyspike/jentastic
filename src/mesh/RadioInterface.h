@@ -374,6 +374,17 @@ class RadioInterface
         return -1;
     }
 
+    /** LR2021 only: send every LoRa packet with a convolutional coding rate (raw 8 = CR8, 9 = CR9, 0 = off).
+     *  RAM only. -1 on radios without it. */
+    virtual int16_t setConvolutionalCodingRate(uint8_t raw)
+    {
+        (void)raw;
+        return -1;
+    }
+
+    /** Raw convolutional coding rate in use (8 or 9), 0 when off or unsupported. */
+    virtual uint8_t getConvolutionalCodingRate() const { return 0; }
+
     /** The syncword the main detector is using for RX. */
     [[nodiscard]] virtual uint8_t getSyncWord() const { return 0; }
 

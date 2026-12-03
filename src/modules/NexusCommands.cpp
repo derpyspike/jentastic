@@ -65,6 +65,7 @@
 #include "modules/NodeInfoModule.h"
 #include "input/InputBroker.h"
 #include "meshUtils.h"
+#include "mesh/LR20x0Band.h"
 #include <FSCommon.h>
 #include <ctype.h>
 #include <climits>  // Nexus-28005: FEATURES hex parser uses ULLONG_MAX for strtoull range check
@@ -4868,6 +4869,35 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             memset(cmdBuf.mBuf, 0, sizeof(cmdBuf.mBuf));
         } else {
             snprintf(replyMsg, sizeof(replyMsg), "JT: Node %08x not found", targetNum);
+        }
+    }
+    // CONVOLUTIONAL [ON [8|9]|OFF]: LR2021 sends every LoRa packet with LI + convolutional coding (ON/CR8 = 4/6,
+    // CR9 = 4/8). Only LR20xx can decode it; RX is unaffected (the header carries the rate). RAM until reboot.
+    else if (strcasecmp(cmd, "CONVOLUTIONAL") == 0 || strncasecmp(cmd, "CONVOLUTIONAL ", 14) == 0 ||
+             strcasecmp(cmd, "CONV") == 0 || strncasecmp(cmd, "CONV ", 5) == 0) {
+        RadioInterface *rif = router ? router->getInterface() : nullptr;
+        const char *arg = skipToken(cmd);
+        const bool show = !*arg || strcasecmp(arg, "STATUS") == 0;
+        const uint8_t raw = show ? 0 : lr2021ConvolutionalArg(arg);
+        int16_t err = 0;
+        if (!rif) {
+            snprintf(replyMsg, sizeof(replyMsg), "JT CONVOLUTIONAL: radio interface unavailable");
+        } else if (!show && raw == 0xFF) {
+            snprintf(replyMsg, sizeof(replyMsg), "JT CONVOLUTIONAL: usage CONVOLUTIONAL [ON [8|9]|OFF]");
+        } else if (!show && (err = rif->setConvolutionalCodingRate(raw)) != 0) {
+            snprintf(replyMsg, sizeof(replyMsg), "JT CONVOLUTIONAL: %s",
+                     err == -1 ? "LR2021 only, not on this radio"
+                     : err == RADIOLIB_ERR_WRONG_MODEM ? "LoRa only, turn SETFSK/SETFLRC off first"
+                                                       : "🔴 radio rejected it, see the log");
+        } else {
+            const uint8_t now = rif->getConvolutionalCodingRate();
+            if (now)
+                snprintf(replyMsg, sizeof(replyMsg),
+                         "JT CONVOLUTIONAL: ON CR%u (LI + convolutional %s) on every TX\n"
+                         "Only LR2021 nodes can decode it. RAM until reboot",
+                         (unsigned)now, now == LR2021_CR_LI_CONV_4_8 ? "4/8" : "4/6");
+            else
+                snprintf(replyMsg, sizeof(replyMsg), "JT CONVOLUTIONAL: OFF (TX on the configured coding rate)");
         }
     }
     // OXIBACKUP (alias NBACKUP): node number, keys, owner, role, LoRa, channels and the Nexus vault in their own flash
@@ -10195,7 +10225,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         } else if (strcasecmp(sub, "ADMIN") == 0 || strcasecmp(sub, "SYSTEM") == 0) {
             startPaging(mp.to == myNodeInfo.my_node_num ? mp.from : 0xFFFFFFFF, mp.channel, replyId, "Help ADMIN/SYS");
             appendPaging("SKEY [1|2] [Key]: Dynamic keys.\nSETROLE <role> [RAM].\nVOLT <1..4> ...\nSETPOWER <dBm>.\n");
-            appendPaging("SETROLESF <5-12> <CLIENT|MUTE|ROUTER|LATE|BASE|OFF> [RAM]: relay role per SF.\nSETREBROADCASTSF <5-12> <ALL|ALL_SKIP|LOCAL|KNOWN|NONE|CORE|OFF> [RAM]: relay mode per SF. Bare: list.\nBLE [STATUS|dBm]: Bluetooth TX power until reboot.\nOXIBACKUP [NOW|RESTORE [CONFIRM]]: identity/settings backup page (nRF52).\n");
+            appendPaging("SETROLESF <5-12> <CLIENT|MUTE|ROUTER|LATE|BASE|OFF> [RAM]: relay role per SF.\nSETREBROADCASTSF <5-12> <ALL|ALL_SKIP|LOCAL|KNOWN|NONE|CORE|OFF> [RAM]: relay mode per SF. Bare: list.\nBLE [STATUS|dBm]: Bluetooth TX power until reboot.\nOXIBACKUP [NOW|RESTORE [CONFIRM]]: identity/settings backup page (nRF52).\nCONVOLUTIONAL [ON [8|9]|OFF]: LR2021 TX with convolutional coding, ON = 4/6, ON 9 = 4/8 (LR2021-only receivers), RAM.\n");
             appendPaging("SETCHNAME <idx> <name>.\nSETCHPSK <idx> <psk>.\nADDCH <name> [psk].\nDELCH <idx>.\nSAVE/LOAD: Vault management.\n");
             appendPaging("SYS: Core health.\nHW: Radio/Clock info.\nTELEMETRY: Power/Env report.\nUTIL: Ch/TX airtime.\nWIFIOTA: ESP32 OTA loader info (project, version, IDF, SHA256, built).\nMCUINFO: MCU identity + runtime state (chip, flash, heap, MAC/DeviceID, up-time).\nSENSORS: I2C devices detected at boot + live power/env/values + GPS.");
             snprintf(replyMsg, sizeof(replyMsg), "JT: Paging ADMIN/SYS help...");

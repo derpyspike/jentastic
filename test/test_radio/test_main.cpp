@@ -5,6 +5,8 @@
 // Regression guarded: a preset clamp, a slot formula, or a stale RX flag re-arming a frame
 // too early; the LR2021 per-packet frequency error (GetLoraPacketStatus freq_offset, bytes 6-8,
 // signed 24-bit Hz) read from the wrong bytes, unsigned, or sign-extended from the wrong bit.
+// /nexus CONVOLUTIONAL's argument mapped to the wrong raw coding rate (CR8/CR9 swapped, or a classic or
+// long-interleaved value sent instead), or a bad argument read as OFF.
 
 #include "Channels.h"
 #include "DisplayFormatters.h"
@@ -41,6 +43,26 @@ static void test_lr2021LoraFreqOffset_signed24BitHzFromBytes6To8()
     TEST_ASSERT_EQUAL_INT32(8388607, lr2021LoraFreqOffsetHz(s));
     s[6] = 0x80, s[7] = 0x00, s[8] = 0x00; // most negative
     TEST_ASSERT_EQUAL_INT32(-8388608, lr2021LoraFreqOffsetHz(s));
+}
+
+// The raw values go on air in SetLoraModulationParams, so they are DS Table 9-4's, not RadioLib's 4/x numbers
+static void test_lr2021ConvolutionalArg_onIsCR8_9IsCR9_offIs0()
+{
+    TEST_ASSERT_EQUAL_UINT8(0x09, LR2021_CR_LI_CONV_4_8);
+    TEST_ASSERT_EQUAL_UINT8(0x08, LR2021_CR_LI_CONV_4_6);
+    // Bare ON is 4/6 (Jenny 2026-12-02)
+    TEST_ASSERT_EQUAL_UINT8(0x08, lr2021ConvolutionalArg("ON"));
+    TEST_ASSERT_EQUAL_UINT8(0x08, lr2021ConvolutionalArg("on"));
+    TEST_ASSERT_EQUAL_UINT8(0x09, lr2021ConvolutionalArg("ON 9"));
+    TEST_ASSERT_EQUAL_UINT8(0x09, lr2021ConvolutionalArg("9"));
+    TEST_ASSERT_EQUAL_UINT8(0x08, lr2021ConvolutionalArg("ON 8"));
+    TEST_ASSERT_EQUAL_UINT8(0x08, lr2021ConvolutionalArg("8"));
+    TEST_ASSERT_EQUAL_UINT8(0, lr2021ConvolutionalArg("OFF"));
+    // Anything else is rejected, not read as OFF: a typo must not silently change the radio
+    TEST_ASSERT_EQUAL_UINT8(0xFF, lr2021ConvolutionalArg(""));
+    TEST_ASSERT_EQUAL_UINT8(0xFF, lr2021ConvolutionalArg("ON 7"));
+    TEST_ASSERT_EQUAL_UINT8(0xFF, lr2021ConvolutionalArg("7"));
+    TEST_ASSERT_EQUAL_UINT8(0xFF, lr2021ConvolutionalArg("ONN"));
 }
 
 static void test_lr20x0BandClassification()
@@ -1561,6 +1583,7 @@ void setup()
     RUN_TEST(test_lr20x0CustomLfPaBandCoversOnly500To1000MHz);
     RUN_TEST(test_lr20x0BandHopDetection);
     RUN_TEST(test_lr2021LoraFreqOffset_signed24BitHzFromBytes6To8);
+    RUN_TEST(test_lr2021ConvolutionalArg_onIsCR8_9IsCR9_offIs0);
     RUN_TEST(test_lr20x0ReconfigurePathSelection);
     RUN_TEST(test_bwCodeToKHz_specialMappings);
     RUN_TEST(test_bwCodeToKHz_passthrough);

@@ -101,6 +101,8 @@ template <class T> class LR20x0Interface : public RadioLibInterface
     float readFrequencyError() override { return getLastRxFrequencyError(); }
     virtual uint8_t getLastRxCodingRate() override;
     virtual int16_t setSyncWordLive(uint8_t syncword) override;
+    int16_t setConvolutionalCodingRate(uint8_t raw) override;
+    uint8_t getConvolutionalCodingRate() const override { return convolutionalCr; }
     virtual uint8_t getSyncWord() const override;
     virtual uint8_t readRxTierProtocol() override;
     virtual bool readRxDetector(uint8_t &detector) override;
@@ -113,6 +115,13 @@ template <class T> class LR20x0Interface : public RadioLibInterface
 
   protected:
     uint8_t lastRxDetector = 0;
+
+    /// /nexus CONVOLUTIONAL: raw coding rate 8 or 9 for every LoRa TX, 0 = the configured long-interleaved rate
+    uint8_t convolutionalCr = 0;
+
+    /// Put convolutionalCr into RadioLib's coding rate and resend SetLoraModulationParams. Every later RadioLib
+    /// modulation setter reuses it; only setCodingRate() and begin() replace it, so call this after either.
+    void applyConvolutionalCodingRate();
 
 
     // GetLoraPacketStatus's coding rate accumulates the bitwise OR of every received header's rate since reset,
