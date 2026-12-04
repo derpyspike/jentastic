@@ -9441,7 +9441,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
     }
     else if (strcasecmp(cmd, "SHORTRSSI") == 0 || strcasecmp(cmd, "SR") == 0) {
         // Self-echo guard: don't reply to loopback / uninitialized rx metrics
-        if (isFromUs(&mp)) return;
+        if (isFromUs(&mp)) { replySuppressed = true; return; } // silent, not the "gave no reply" fallback
 
         uint32_t hopsUsed = (mp.hop_start >= mp.hop_limit) ? (mp.hop_start - mp.hop_limit) : 0;
         uint8_t relayByte = (uint8_t)(mp.relay_node & 0xFF);
@@ -9460,7 +9460,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
     }
     else if (strcasecmp(cmd, "RSSITEL") == 0 || strcasecmp(cmd, "RT") == 0) {
         // Self-echo guard: don't reply to loopback / uninitialized rx metrics
-        if (isFromUs(&mp)) return;
+        if (isFromUs(&mp)) { replySuppressed = true; return; } // silent, not the "gave no reply" fallback
 
         uint32_t hopsUsed = (mp.hop_start >= mp.hop_limit) ? (mp.hop_start - mp.hop_limit) : 0;
         uint8_t relayByte = (uint8_t)(mp.relay_node & 0xFF);
@@ -9557,7 +9557,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         // / MQTT-echo / retransmission reaches handleReceived with mp.from == our
         // node num, and rx_rssi / rx_snr / rx_frequency_error are uninitialized →
         // we'd report all-zeroed metrics. Skip silently.
-        if (isFromUs(&mp)) return;
+        if (isFromUs(&mp)) { replySuppressed = true; return; } // silent, not the "gave no reply" fallback
         // Report signal metrics of the command packet itself. JenCore paths are
         // bounded by the 64-byte wire budget, not Meshtastic's 7-hop hop_start.
         uint8_t jcHops = 0, jcLimit = 0;
