@@ -958,14 +958,14 @@ bool RadioLibInterface::sendRawFrame(const uint8_t *bytes, size_t len)
         if (wanted != meshtastic::nexus::TIER_NONE) {
             bool found = false;
             if (meshtastic::nexus::tierCarriesProtocol(cfg.main_protocol, wanted)) {
-                rawTxSync = cfg.main_syncword;
+                rawTxSync = meshtastic::nexus::tierTxSyncword(cfg.main_syncword, wanted, syncWord);
                 found = true;
             }
             if (!found) {
                 for (uint8_t i = 0; i < cfg.side_count; ++i) {
                     if (cfg.side[i].enabled && meshtastic::nexus::tierCarriesProtocol(cfg.side[i].protocol, wanted)) {
                         rawTxSf = cfg.side[i].sf;
-                        rawTxSync = cfg.side[i].syncword;
+                        rawTxSync = meshtastic::nexus::tierTxSyncword(cfg.side[i].syncword, wanted, syncWord);
                         break;
                     }
                 }

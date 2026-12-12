@@ -8,6 +8,7 @@
 
 #pragma once
 #include "Channels.h"
+#include "concurrency/Lock.h"
 #include "concurrency/OSThread.h"
 #include "configuration.h"
 #include "detect/ScanI2CConsumer.h"
@@ -921,6 +922,8 @@ public:
     /// power of the Meshtastic tier on that SF (main or side). False if no Meshtastic tier listens there (sent with
     /// the main syncword); without TIER always true with the main syncword.
     bool meshtasticTxForSf(uint8_t sf, uint8_t &syncword, int8_t &power) const;
+    /// The word a Meshtastic packet goes out with on a tier listening on `tierSync` (never the RX-only 0x1B hybrid)
+    uint8_t meshtasticTierTxSync(uint8_t tierSync) const;
     /// TX settings for a reply to request `requestId` from `to`; false if it was not recorded
     bool tierReplyTx(uint32_t requestId, uint32_t to, uint8_t &sf, uint8_t &syncword, int8_t &power) const;
 
@@ -1251,6 +1254,40 @@ private:
         bool is_reaction = false;
     };
     PendingReply pendingReply;
+
+    // Work a command asks for that goes through the router (send a packet, start a trace) or is
+    // stack-heavy (BSAVE/BLOAD). The command dispatcher runs ~2 KB deep, and a send from there
+    // loops broadcasts back through every module on top of it; runOnce() runs these at top level.
+    enum class DeferredKind : uint8_t { Packet, Position, Trace, BackupSave, BackupLoad, Command };
+    struct DeferredJob {
+        DeferredKind kind = DeferredKind::Packet;
+        meshtastic_MeshPacket *packet = nullptr; // Packet: owned by the queue until sent; Command: copy of the request
+        uint32_t node = 0;                       // Position: destination; Trace: target; Command: reply id
+        uint8_t channel = 0;                     // Position
+        uint8_t sf = 0;                          // Trace: request pinned to this SF, 0 = none
+        ReplyContext reply;                      // Trace, BackupSave, BackupLoad
+        char *command = nullptr;                 // Command: heap copy of the text, freed after the run
+        uint8_t depth = 0;                       // Command: nesting depth it runs at
+        bool isBroadcast = false;                // Command
+        bool toPhoneOnly = false;                // Command
+    };
+    static constexpr uint8_t kDeferredJobSlots = 4;
+    DeferredJob deferredJobs[kDeferredJobSlots];
+    uint8_t deferredJobHead = 0, deferredJobCount = 0;
+    concurrency::Lock deferredJobLock;
+    bool deferJob(const DeferredJob &job);
+    // A command run from inside another (a direct macro) goes through runOnce(): run in place it would
+    // put a second dispatcher frame on the stack. False when out of memory or the queue is full.
+    bool deferCommand(const meshtastic_MeshPacket &request, const char *cmd, bool isBroadcast, uint32_t replyId,
+                      bool toPhoneOnly, int depth);
+    void runDeferredJobs();
+    void runDeferredJob(const DeferredJob &job);
+
+  public:
+    // Queue p for runOnce() to send; the queue owns it from here. False (p released) when full.
+    bool deferSend(meshtastic_MeshPacket *p);
+
+  private:
 
     // Nexus: cmdBuf and replyMsg are class members because they are
     // shared between handleReceived / handleLocal / handleNexusCommand

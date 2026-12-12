@@ -83,4 +83,11 @@ meshtastic_Config_DeviceConfig_RebroadcastMode relayModeFor(const meshtastic_Mes
 /// Whether this node relays `p` at all: role not CLIENT_MUTE and mode not NONE, both by its SF
 bool relaysPacket(const meshtastic_MeshPacket *p);
 
+/// Whether the CORE_PORTNUMS_ONLY port filter applies to a decoded packet. A Nexus (trusted) channel is exempt: there
+/// every port is handled and relayed, also the ones the filter would drop (PRIVATE_APP and other non-core ports).
+inline bool corePortsOnlyApplies(meshtastic_Config_DeviceConfig_RebroadcastMode mode, bool onNexusChannel)
+{
+    return mode == meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY && !onNexusChannel;
+}
+
 } // namespace nexus

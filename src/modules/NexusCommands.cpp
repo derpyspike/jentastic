@@ -36,6 +36,7 @@
 #include "mesh/Throttle.h"
 #include "modules/NexusModule.h"
 #include "modules/NexusTxHook.h"
+#include "modules/NexusTeleDia.h"
 #include "mesh/NexusSfRelay.h"
 #if HAS_BLUETOOTH && defined(ARCH_NRF52) && !MESHTASTIC_EXCLUDE_BLUETOOTH
 #include <bluefruit.h> // /nexus BLE
@@ -75,6 +76,7 @@
 #endif
 #include "Router.h"
 #include "airtime.h"
+#include "concurrency/LockGuard.h"
 #include "configuration.h"
 #include "UptimeClock.h"   // Time::getMillisMonotonic() — wrap-safe 64-bit uptime
 #include "main.h"
@@ -439,6 +441,45 @@ static void nexus_base64_encode(char *out, const uint8_t *in, size_t in_len, boo
     out[j] = '\0';
 }
 
+// Protobuf scratch for the command chain. These four structs are 216-480 B each and their lifetimes overlap in
+// SETCONFIG, so as locals they cost every /nexus command ~1.5 KB of an 8 KB loop stack. Commands run on the main
+// task only, one arm per call, and no arm keeps one across a nested handleNexusCommand(). Each call hands back the
+// same object reset to its defaults: never hold two of one type at once.
+static meshtastic_Config &scratchConfig()
+{
+    static const meshtastic_Config fresh = meshtastic_Config_init_default;
+    static meshtastic_Config scratch;
+    scratch = fresh;
+    return scratch;
+}
+static meshtastic_ModuleConfig &scratchModuleConfig()
+{
+    static const meshtastic_ModuleConfig fresh = meshtastic_ModuleConfig_init_default;
+    static meshtastic_ModuleConfig scratch;
+    scratch = fresh;
+    return scratch;
+}
+static meshtastic_AdminMessage &scratchAdminMessage()
+{
+    static const meshtastic_AdminMessage fresh = meshtastic_AdminMessage_init_default;
+    static meshtastic_AdminMessage scratch;
+    scratch = fresh;
+    return scratch;
+}
+static meshtastic_MeshPacket &scratchPacket()
+{
+    static const meshtastic_MeshPacket fresh = meshtastic_MeshPacket_init_default;
+    static meshtastic_MeshPacket scratch;
+    scratch = fresh;
+    return scratch;
+}
+static meshtastic_Telemetry &scratchTelemetry()
+{
+    static meshtastic_Telemetry scratch;
+    memset(&scratch, 0, sizeof(scratch));
+    return scratch;
+}
+
 // TraceRoute callback: receives a TRACEROUTE result and turns it into a
 // mesh reply. Registered via traceRouteModule->setNexusTraceCallback().
 // Uses 200-byte stack buffer (NEXUS_MAX_REPLY). Kept here (was
@@ -457,6 +498,130 @@ static void onNexusTraceResult(const String &result, int8_t rssi, float freqErr,
 
     nexusModule->sendReply(nexusModule->traceReply, replyMsg, strlen(replyMsg));
     nexusModule->trace_reply_to = 0; // Clear
+}
+
+bool NexusModule::deferJob(const DeferredJob &job)
+{
+    {
+        concurrency::LockGuard g(&deferredJobLock);
+        if (deferredJobCount >= kDeferredJobSlots)
+            return false;
+        deferredJobs[(deferredJobHead + deferredJobCount) % kDeferredJobSlots] = job;
+        deferredJobCount++;
+    }
+    setIntervalFromNow(0);
+    return true;
+}
+
+bool NexusModule::deferCommand(const meshtastic_MeshPacket &request, const char *cmd, bool isBroadcast, uint32_t replyId,
+                               bool toPhoneOnly, int depth)
+{
+    DeferredJob job;
+    job.kind = DeferredKind::Command;
+    job.packet = packetPool.allocCopy(request, 0);
+    job.command = cmd ? strdup(cmd) : nullptr;
+    job.node = replyId;
+    job.depth = (uint8_t)depth;
+    job.isBroadcast = isBroadcast;
+    job.toPhoneOnly = toPhoneOnly;
+    if (job.packet && job.command && deferJob(job))
+        return true;
+    LOG_WARN("Nexus: nested command not queued (memory or queue full)");
+    if (job.packet)
+        packetPool.release(job.packet);
+    free(job.command);
+    return false;
+}
+
+bool NexusModule::deferSend(meshtastic_MeshPacket *p)
+{
+    if (!p)
+        return false;
+    DeferredJob job;
+    job.packet = p;
+    if (deferJob(job))
+        return true;
+    LOG_WARN("Nexus: deferred send queue full, dropping packet 0x%08x", p->id);
+    packetPool.release(p);
+    return false;
+}
+
+// Called from runOnce(): one job at a time, outside the lock, so a job may queue another.
+void NexusModule::runDeferredJobs()
+{
+    for (;;) {
+        DeferredJob job;
+        {
+            concurrency::LockGuard g(&deferredJobLock);
+            if (deferredJobCount == 0)
+                return;
+            job = deferredJobs[deferredJobHead];
+            deferredJobs[deferredJobHead] = DeferredJob();
+            deferredJobHead = (deferredJobHead + 1) % kDeferredJobSlots;
+            deferredJobCount--;
+        }
+        runDeferredJob(job);
+    }
+}
+
+void NexusModule::runDeferredJob(const DeferredJob &job)
+{
+    char msg[NEXUS_MAX_REPLY];
+    switch (job.kind) {
+    case DeferredKind::Packet:
+        if (service)
+            service->sendToMesh(job.packet);
+        else
+            packetPool.release(job.packet);
+        return;
+    case DeferredKind::Command:
+        handleNexusCommand(*job.packet, job.command, job.isBroadcast, job.node, job.toPhoneOnly, job.depth);
+        packetPool.release(job.packet);
+        free(job.command);
+        return;
+    case DeferredKind::Position:
+        if (positionModule)
+            positionModule->sendOurPosition(job.node, false, job.channel);
+        return;
+    case DeferredKind::Trace:
+        if (traceRouteModule && traceRouteModule->startTraceRoute(job.node)) {
+            if (job.sf) {
+                uint8_t sync = 0;
+                int8_t pwr = 0x7F;
+                const bool tierHeard = meshtasticTxForSf(job.sf, sync, pwr);
+                // Queued but not sent yet: pin it before the radio picks it up
+                NexusTxHook::setOverride(traceRouteModule->getTracingRequestId(), job.sf, pwr, sync, true);
+                snprintf(msg, sizeof(msg), "JT: Starting trace to !%08x on SF%u...%s", job.node, (unsigned)job.sf,
+                         tierHeard ? "" : "\nnote: no Meshtastic tier on that SF, main syncword");
+            } else {
+                snprintf(msg, sizeof(msg), "JT: Starting trace to !%08x...", job.node);
+            }
+        } else {
+            trace_active = false;
+            trace_reply_to = 0;
+            if (traceRouteModule)
+                traceRouteModule->setNexusTraceCallback(nullptr);
+            snprintf(msg, sizeof(msg), "JT: Trace failed to start");
+        }
+        break;
+    case DeferredKind::BackupSave:
+        snprintf(msg, sizeof(msg), nodeDB->backupPreferences(meshtastic_AdminMessage_BackupLocation_FLASH)
+                                       ? "JT: Config snapshot saved to Flash."
+                                       : "JT: BSAVE Error - Flash write failed.");
+        break;
+    case DeferredKind::BackupLoad:
+        if (nodeDB->restorePreferences(meshtastic_AdminMessage_BackupLocation_FLASH,
+                                       SEGMENT_DEVICESTATE | SEGMENT_CONFIG | SEGMENT_MODULECONFIG | SEGMENT_CHANNELS)) {
+            snprintf(msg, sizeof(msg), "JT: Config restored. Rebooting...");
+            // AdminModule::reboot() takes SECONDS. 5s leaves time for the reply to flush.
+            if (adminModule)
+                adminModule->reboot(5);
+        } else {
+            snprintf(msg, sizeof(msg), "JT: BLOAD Error - Backup not found or invalid.");
+        }
+        break;
+    }
+    sendReply(job.reply, msg, strlen(msg));
 }
 
 #if NEXUS_ENABLE_JENCORE_SNIFFER
@@ -532,7 +697,10 @@ static void sendNexusStatusMessage(const char *text, uint8_t channel = 0)
     p->decoded.want_response = false;
     p->priority = meshtastic_MeshPacket_Priority_BACKGROUND;
     p->channel = channel;
-    service->sendToMesh(p);
+    if (meshtastic::nexusModule)
+        meshtastic::nexusModule->deferSend(p); // only commands call this; runOnce() sends it
+    else
+        packetPool.release(p);
 }
 
 #if NEXUS_ENABLE_JENWAN
@@ -643,8 +811,12 @@ static void sendTextOnSf(uint8_t sf, int ch, const char *msg, char *reply, size_
     int8_t pwr = 0x7F;
     const bool tierHeard = !meshtastic::nexusModule || meshtastic::nexusModule->meshtasticTxForSf(sf, sync, pwr);
     NexusTxHook::setOverride(tp->id, sf, pwr, sync, true);
-    if (service)
-        service->sendToMesh(tp);
+    if (!meshtastic::nexusModule || !meshtastic::nexusModule->deferSend(tp)) {
+        if (!meshtastic::nexusModule)
+            packetPool.release(tp);
+        snprintf(reply, replySize, "JT: Text not sent: command queue full, try again.");
+        return;
+    }
     snprintf(reply, replySize, "JT: Text sent on SF%u to Ch %d (%s)%s%s", (unsigned)sf, ch, channels.getByIndex(ch).settings.name,
              sf == NexusTxHook::homeSf(rif) ? " (same as main SF)" : "",
              tierHeard ? "" : "\nnote: no Meshtastic tier on that SF, main syncword");
@@ -746,7 +918,11 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
         ReplyContext context{mp.to == myNodeInfo.my_node_num ? mp.from : 0xFFFFFFFF, mp.channel, replyId, toPhoneOnly,
                              toPhoneOnly || (mp.to != myNodeInfo.my_node_num)};
         const char *error = "JT: Command nesting limit exceeded (max 3).";
-        sendReply(context, error, strlen(error));
+        // Queued, not sent: this is the deepest the dispatcher gets, no room for a router send on top.
+        if (!context.phoneOnly)
+            queueMeshReply(context.to, context.channel, context.replyId, error, strlen(error), false, true);
+        if (context.phoneOnly || context.copyToPhone)
+            sendToPhone(context.to, context.channel, context.replyId, error, strlen(error));
         return;
     }
     const unsigned pagingGenerationBefore = pagingGeneration;
@@ -907,17 +1083,28 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
         if (foundTarget && *p != '\0') {
             LOG_INFO("Nexus: Command REDIRECT to %08x Ch %d: %s", (unsigned int)targetTo, (int)targetCh, p);
             // Re-execute with overridden context
-            meshtastic_MeshPacket mock = mp;
-            mock.channel = targetCh;
-            mock.from = (targetTo == 0xFFFFFFFF) ? mp.from : targetTo;
-            mock.to = (targetTo == 0xFFFFFFFF) ? 0xFFFFFFFF : myNodeInfo.my_node_num;
+            // From the pool, not a local: the copy is 476 B and would sit under the whole redirected command.
+            meshtastic_MeshPacket *mock = packetPool.allocCopy(mp, 0);
+            if (!mock) {
+                const bool toUs = mp.to == myNodeInfo.my_node_num;
+                const char *error = "JT: Redirect failed, out of packet memory. Try again.";
+                if (!toPhoneOnly)
+                    queueMeshReply(toUs ? mp.from : 0xFFFFFFFF, mp.channel, replyId, error, strlen(error), false, true);
+                if (toPhoneOnly || !toUs)
+                    sendToPhone(toUs ? mp.from : 0xFFFFFFFF, mp.channel, replyId, error, strlen(error));
+                return;
+            }
+            mock->channel = targetCh;
+            mock->from = (targetTo == 0xFFFFFFFF) ? mp.from : targetTo;
+            mock->to = (targetTo == 0xFFFFFFFF) ? 0xFFFFFFFF : myNodeInfo.my_node_num;
 
             // Swap 'from' so replies target the new node if it's a DM
             if (targetTo != 0xFFFFFFFF) {
-                mock.from = targetTo;
+                mock->from = targetTo;
             }
 
-            handleNexusCommand(mock, p, (targetTo == 0xFFFFFFFF), replyId, toPhoneOnly, redirect_depth + 1);
+            handleNexusCommand(*mock, p, (targetTo == 0xFFFFFFFF), replyId, toPhoneOnly, redirect_depth + 1);
+            packetPool.release(mock);
             return;
         }
     }
@@ -1656,7 +1843,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                 // Trigger radio re-init
                 pendingLoRaApplyAt = Time::getMillis() + 5000;
                 pendingLoRaConfig = true;
-                meshtastic_Config pc = meshtastic_Config_init_default;
+                meshtastic_Config &pc = scratchConfig();
                 pc.which_payload_variant = meshtastic_Config_lora_tag;
                 pc.payload_variant.lora = config.lora;
                 pendingConfig = pc;
@@ -1681,7 +1868,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
 
                 pendingLoRaApplyAt = Time::getMillis() + 5000;
                 pendingLoRaConfig = true;
-                meshtastic_Config pc = meshtastic_Config_init_default;
+                meshtastic_Config &pc = scratchConfig();
                 pc.which_payload_variant = meshtastic_Config_lora_tag;
                 pc.payload_variant.lora = config.lora;
                 pendingConfig = pc;
@@ -1698,7 +1885,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
 
                     pendingLoRaApplyAt = Time::getMillis() + 5000;
                     pendingLoRaConfig = true;
-                    meshtastic_Config pc = meshtastic_Config_init_default;
+                    meshtastic_Config &pc = scratchConfig();
                     pc.which_payload_variant = meshtastic_Config_lora_tag;
                     pc.payload_variant.lora = config.lora;
                     pendingConfig = pc;
@@ -1826,8 +2013,10 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                 } else {
                     // Direct macro
                     snprintf(replyMsg, sizeof(replyMsg), "JT: Executing macro '%s'...", name);
-                    handleNexusCommand(mp, nexus_macros[slot].command, isBroadcast, replyId, toPhoneOnly, redirect_depth + 1);
-                    replySuppressed = true; // the nested call already sent its reply
+                    if (deferCommand(mp, nexus_macros[slot].command, isBroadcast, replyId, toPhoneOnly, redirect_depth + 1))
+                        replySuppressed = true; // the macro's command sends its own reply
+                    else
+                        snprintf(replyMsg, sizeof(replyMsg), "JT: Macro '%s' not run, command queue full. Try again.", name);
                     return;
                 }
             } else snprintf(replyMsg, sizeof(replyMsg), "JT: Macro '%s' not found", name);
@@ -2186,27 +2375,21 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                  "JT: DBFLUSH %s (freeze flags unchanged: nodedb=%d warm=%d device=%d config=%d).",
                  ok ? "OK" : "FAILED", (int)freeze_nodedb, (int)freeze_warm, (int)freeze_device, (int)freeze_config);
     }
+    else if (strcasecmp(cmd, "TELEDIA") == 0 || strncasecmp(cmd, "TELEDIA ", 8) == 0) {
+        // Daily telemetry: series sampled at their own intervals and sent once a day (NexusTeleDia.cpp). Saved to its
+        // own files (/nexus_teledia.bin, /nexus_teledia_d.bin), not the vault.
+        ::nexus::teledia::command(cmd + 7, replyMsg, sizeof(replyMsg));
+    }
     else if (strcasecmp(cmd, "FIREWALL") == 0 || strcasecmp(cmd, "FW") == 0 ||
-             strncasecmp(cmd, "FIREWALL ", 10) == 0 || strncasecmp(cmd, "FW ", 3) == 0) {
+             strncasecmp(cmd, "FIREWALL ", 9) == 0 || strncasecmp(cmd, "FW ", 3) == 0) {
         // FIREWALL / FW: aggregated firewall status (single paging buffer)
-        // FIREWALL <sub> / FW <sub>: delegate to existing handler (recursive dispatch).
         const char *sub = nullptr;
-        if (strncasecmp(cmd, "FIREWALL ", 10) == 0) sub = cmd + 10;
+        if (strncasecmp(cmd, "FIREWALL ", 9) == 0) sub = cmd + 9;
         else if (strncasecmp(cmd, "FW ", 3) == 0) sub = cmd + 3;
         while (sub && *sub == ' ') sub++;
 
         if (sub && *sub != '\0') {
-            // Anti-recursion: refuse nested FW/FIREWALL to avoid loops
-            if (strncasecmp(sub, "FW ", 3) == 0 || strcasecmp(sub, "FW") == 0 ||
-                strncasecmp(sub, "FIREWALL ", 10) == 0 || strcasecmp(sub, "FIREWALL") == 0) {
-                snprintf(replyMsg, sizeof(replyMsg), "JT: FW nested call rejected (anti-recursion guard).");
-            } else {
-                // Delegate to existing handler with the sub-command as the new cmd.
-                // Original reply_id is preserved; sub-handler fills replyMsg.
-                handleNexusCommand(mp, sub, isBroadcast, replyId, toPhoneOnly, redirect_depth + 1);
-                replySuppressed = true; // the nested call already sent its reply
-                return;
-            }
+            snprintf(replyMsg, sizeof(replyMsg), "JT FW: takes no arguments. Send the section's own command (e.g. DROPS).");
         } else {
             // No sub-command: build a single paged report with all sections.
             startPaging(mp.to == myNodeInfo.my_node_num ? mp.from : 0xFFFFFFFF, mp.channel, replyId, "FW STATUS");
@@ -4118,8 +4301,8 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         bool setBase = false;
         bool setModule = false;
 
-        meshtastic_Config pc = meshtastic_Config_init_default;
-        meshtastic_ModuleConfig mc = meshtastic_ModuleConfig_init_default;
+        meshtastic_Config &pc = scratchConfig();
+        meshtastic_ModuleConfig &mc = scratchModuleConfig();
 
         if (strncasecmp(p, "NI", 2) == 0) {
             pc.which_payload_variant = meshtastic_Config_device_tag;
@@ -4175,13 +4358,13 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                 float lat = atof(valStr);
                 float lon = atof(comma + 1);
                 if (adminModule) {
-                    meshtastic_AdminMessage am = meshtastic_AdminMessage_init_default;
+                    meshtastic_AdminMessage &am = scratchAdminMessage();
                     am.which_payload_variant = meshtastic_AdminMessage_set_fixed_position_tag;
                     am.set_fixed_position.latitude_i = (int32_t)(lat * 1e7);
                     am.set_fixed_position.longitude_i = (int32_t)(lon * 1e7);
                     am.set_fixed_position.time = getTime();
 
-                    meshtastic_MeshPacket dummyPacket = meshtastic_MeshPacket_init_default;
+                    meshtastic_MeshPacket &dummyPacket = scratchPacket();
                     adminModule->handleReceivedProtobuf(dummyPacket, &am);
 
                     snprintf(replyMsg, sizeof(replyMsg), "JT: Manual location set to %.5f,%.5f", lat, lon);
@@ -4427,7 +4610,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         snprintf(replyMsg, sizeof(replyMsg), "JT TELEMETRY:\n%s", metricsBuf);
     }
     else if (strcasecmp(cmd, "ENV") == 0) {
-        meshtastic_Telemetry em = meshtastic_Telemetry_init_zero;
+        meshtastic_Telemetry &em = scratchTelemetry();
         if (meshtastic::getNexusEnvironmentTelemetry(&em) && em.which_variant == meshtastic_Telemetry_environment_metrics_tag) {
             auto &e = em.variant.environment_metrics;
             memset(cmdBuf.envBuf, 0, sizeof(cmdBuf.envBuf));
@@ -4445,7 +4628,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         }
     }
     else if (strcasecmp(cmd, "POWER") == 0) {
-        meshtastic_Telemetry m = meshtastic_Telemetry_init_zero;
+        meshtastic_Telemetry &m = scratchTelemetry();
         bool hasLive = meshtastic::getNexusPowerTelemetry(&m);
 
         float v1 = 0, i1 = 0, v2 = 0, i2 = 0, v3 = 0, i3 = 0;
@@ -4496,7 +4679,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                      (unsigned int)c.wait_bluetooth_secs, (unsigned int)c.sds_secs,
                      (unsigned int)c.ls_secs, (unsigned int)c.min_wake_secs);
         } else {
-            meshtastic_Config pc = meshtastic_Config_init_default;
+            meshtastic_Config &pc = scratchConfig();
             pc.which_payload_variant = meshtastic_Config_power_tag;
             pc.payload_variant.power = config.power;
             bool valid = true;
@@ -4536,7 +4719,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             snprintf(replyMsg, sizeof(replyMsg), "JT WIFI: N/A (Hardware)");
 #endif
         } else {
-            meshtastic_Config nc = meshtastic_Config_init_default;
+            meshtastic_Config &nc = scratchConfig();
             nc.which_payload_variant = meshtastic_Config_network_tag;
             nc.payload_variant.network = config.network;
             bool valid = true;
@@ -4981,23 +5164,15 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         }
         delete b;
     }
-    else if (strcasecmp(cmd, "BSAVE") == 0) {
-        if (nodeDB->backupPreferences(meshtastic_AdminMessage_BackupLocation_FLASH)) {
-            snprintf(replyMsg, sizeof(replyMsg), "JT: Config snapshot saved to Flash.");
-        } else {
-            snprintf(replyMsg, sizeof(replyMsg), "JT: BSAVE Error - Flash write failed.");
-        }
-    }
-    else if (strcasecmp(cmd, "BLOAD") == 0) {
-        if (nodeDB->restorePreferences(meshtastic_AdminMessage_BackupLocation_FLASH,
-                                       SEGMENT_DEVICESTATE | SEGMENT_CONFIG | SEGMENT_MODULECONFIG | SEGMENT_CHANNELS)) {
-            snprintf(replyMsg, sizeof(replyMsg), "JT: Config restored. Rebooting...");
-            // AdminModule::reboot() takes SECONDS (was reboot(1000) = 16.7 min,
-            // A2 in the audit). 5s leaves time for the reply to flush.
-            if (adminModule) adminModule->reboot(5);
-        } else {
-            snprintf(replyMsg, sizeof(replyMsg), "JT: BLOAD Error - Backup not found or invalid.");
-        }
+    else if (strcasecmp(cmd, "BSAVE") == 0 || strcasecmp(cmd, "BLOAD") == 0) {
+        // Run from runOnce(): backup/restore need ~3 KB of stack on top of this dispatcher. The job replies.
+        DeferredJob job;
+        job.kind = strcasecmp(cmd, "BSAVE") == 0 ? DeferredKind::BackupSave : DeferredKind::BackupLoad;
+        job.reply = {isDM ? mp.from : 0xFFFFFFFF, mp.channel, replyId, toPhoneOnly, toPhoneOnly || !isDM};
+        if (deferJob(job))
+            replySuppressed = true;
+        else
+            snprintf(replyMsg, sizeof(replyMsg), "JT: Busy, try again.");
     }
     else if (strcasecmp(cmd, "REBOOT") == 0) {
         LOG_INFO("Nexus: Reboot triggered");
@@ -5335,7 +5510,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                 if (nodeInfoModule) nodeInfoModule->triggerImmediateNodeInfoCheck();
                 snprintf(replyMsg, sizeof(replyMsg), "JT: Role set to %s (%d) in RAM (no reboot).", roleArg, role);
             } else {
-                meshtastic_Config c = meshtastic_Config_init_default;
+                meshtastic_Config &c = scratchConfig();
                 c.which_payload_variant = meshtastic_Config_device_tag;
                 c.payload_variant.device = config.device;
                 c.payload_variant.device.role = (meshtastic_Config_DeviceConfig_Role)role;
@@ -6197,7 +6372,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             }
 
             if (valid) {
-                meshtastic_Config c = meshtastic_Config_init_default;
+                meshtastic_Config &c = scratchConfig();
                 c.which_payload_variant = meshtastic_Config_lora_tag;
                 c.payload_variant.lora = config.lora;
                 c.payload_variant.lora.fem_lna_mode = enable ? meshtastic_Config_LoRaConfig_FEM_LNA_Mode_ENABLED : meshtastic_Config_LoRaConfig_FEM_LNA_Mode_DISABLED;
@@ -6223,7 +6398,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                         (strncasecmp(cmd, "SETTXPOWER ", 11) == 0) ? cmd + 11 : cmd + 7;
         int8_t pwr = atoi(p);
         if (pwr >= -9 && pwr <= 31) {
-            meshtastic_Config c = meshtastic_Config_init_default;
+            meshtastic_Config &c = scratchConfig();
             c.which_payload_variant = meshtastic_Config_lora_tag;
             c.payload_variant.lora = config.lora;
             c.payload_variant.lora.tx_power = pwr;
@@ -7238,7 +7413,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             snprintf(replyMsg, sizeof(replyMsg), "JT: LoRa Ignore MQTT is %s", config.lora.ignore_mqtt ? "ON" : "OFF");
         } else {
             bool enable = (strcasecmp(p, "ON") == 0 || strcasecmp(p, "1") == 0);
-            meshtastic_Config c = meshtastic_Config_init_default;
+            meshtastic_Config &c = scratchConfig();
             c.which_payload_variant = meshtastic_Config_lora_tag;
             c.payload_variant.lora = config.lora;
             c.payload_variant.lora.ignore_mqtt = enable;
@@ -7265,7 +7440,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             else if (isdigit(p[0])) mode = atoi(p);
 
             if (mode >= 0 && mode <= 5) {
-                meshtastic_Config c = meshtastic_Config_init_default;
+                meshtastic_Config &c = scratchConfig();
                 c.which_payload_variant = meshtastic_Config_device_tag;
                 c.payload_variant.device = config.device;
                 c.payload_variant.device.rebroadcast_mode = (meshtastic_Config_DeviceConfig_RebroadcastMode)mode;
@@ -7634,7 +7809,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                 altModem = NexusAltModem{0, 0.0f, 0.0f, 0.0f, 0};
                 pendingLoRaConfig = true;
                 pendingLoRaApplyAt = Time::getMillis() + 5000;
-                meshtastic_Config pc = meshtastic_Config_init_default;
+                meshtastic_Config &pc = scratchConfig();
                 pc.which_payload_variant = meshtastic_Config_lora_tag;
                 pc.payload_variant.lora = config.lora;
                 pendingConfig = pc;
@@ -7693,7 +7868,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                     altModem.rxBwKHz = 0.0f;
                     pendingLoRaConfig = true;
                     pendingLoRaApplyAt = Time::getMillis() + 5000;
-                    meshtastic_Config pc = meshtastic_Config_init_default;
+                    meshtastic_Config &pc = scratchConfig();
                     pc.which_payload_variant = meshtastic_Config_lora_tag;
                     pc.payload_variant.lora = config.lora;
                     pendingConfig = pc;
@@ -7771,7 +7946,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                     altModem.preambleBits = (uint16_t)pre;
                     pendingLoRaConfig = true;
                     pendingLoRaApplyAt = Time::getMillis() + 5000;
-                    meshtastic_Config pc = meshtastic_Config_init_default;
+                    meshtastic_Config &pc = scratchConfig();
                     pc.which_payload_variant = meshtastic_Config_lora_tag;
                     pc.payload_variant.lora = config.lora;
                     pendingConfig = pc;
@@ -9669,8 +9844,10 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                 memcpy(tp->decoded.payload.bytes, p, msgLen);
                 tp->decoded.payload.size = msgLen;
 
-                if (service) service->sendToMesh(tp);
-                snprintf(replyMsg, sizeof(replyMsg), "JT: Text sent to Ch 0");
+                if (deferSend(tp))
+                    snprintf(replyMsg, sizeof(replyMsg), "JT: Text sent to Ch 0");
+                else
+                    snprintf(replyMsg, sizeof(replyMsg), "JT: Text not sent: command queue full, try again.");
             }
         }
     }
@@ -9694,8 +9871,11 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                 memcpy(tp->decoded.payload.bytes, msgStart, msgLen);
                 tp->decoded.payload.size = msgLen;
 
-                if (service) service->sendToMesh(tp);
-                snprintf(replyMsg, sizeof(replyMsg), "JT: Text sent to Ch %d (%s)", chIdx, channels.getByIndex(chIdx).settings.name);
+                if (deferSend(tp))
+                    snprintf(replyMsg, sizeof(replyMsg), "JT: Text sent to Ch %d (%s)", chIdx,
+                             channels.getByIndex(chIdx).settings.name);
+                else
+                    snprintf(replyMsg, sizeof(replyMsg), "JT: Text not sent: command queue full, try again.");
             }
         }
     }
@@ -9709,8 +9889,10 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                 dp->channel = 0;  // Explicitly use channel 0 for DM (or standard routing)
                 strncpy((char*)dp->decoded.payload.bytes, "JT: Hello World (DM Test)", sizeof(dp->decoded.payload.bytes));
                 dp->decoded.payload.size = strlen("JT: Hello World (DM Test)");
-                if (service) service->sendToMesh(dp);
-                snprintf(replyMsg, sizeof(replyMsg), "JT: DM Test sent to !%08x", mp.from);
+                if (deferSend(dp))
+                    snprintf(replyMsg, sizeof(replyMsg), "JT: DM Test sent to !%08x", mp.from);
+                else
+                    snprintf(replyMsg, sizeof(replyMsg), "JT: DM Test not sent: command queue full, try again.");
             }
         } else {
             LOG_ERROR("Nexus: DMTEST Failed - !%08x has no Public Key in NodeDB", mp.from);
@@ -9722,8 +9904,14 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         // If DM, send as PKI back to sender. If Channel, send to broadcast on that channel.
         if (positionModule) {
             bool isDM = (mp.to == myNodeInfo.my_node_num);
-            positionModule->sendOurPosition(isDM ? mp.from : NODENUM_BROADCAST, false, mp.channel);
-            snprintf(replyMsg, sizeof(replyMsg), "JT: Position injected to %s", isDM ? "DM" : "Channel");
+            DeferredJob job;
+            job.kind = DeferredKind::Position;
+            job.node = isDM ? mp.from : NODENUM_BROADCAST;
+            job.channel = mp.channel;
+            if (deferJob(job))
+                snprintf(replyMsg, sizeof(replyMsg), "JT: Position injected to %s", isDM ? "DM" : "Channel");
+            else
+                snprintf(replyMsg, sizeof(replyMsg), "JT: Position not sent: command queue full, try again.");
         } else {
             snprintf(replyMsg, sizeof(replyMsg), "JT: PositionModule not available.");
         }
@@ -9761,10 +9949,11 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         if (customChannel) {
             targetCh = findChannelByNameOrIndex(cmdPtr, &next);
             if (targetCh < 0) {
+                // Falls through to the reply tail; a bare return skipped it and the command went silent.
                 snprintf(replyMsg, sizeof(replyMsg), "JT: Invalid channel");
-                return;
+            } else {
+                cmdPtr = next;
             }
-            cmdPtr = next;
         }
 
         int hopLim = 3, hopStart = 3;
@@ -9777,10 +9966,12 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             while (*cmdPtr == ' ') cmdPtr++;
         }
 
-        uint32_t targetId = isMyNode ? myNodeInfo.my_node_num : findNodeByShortNameOrHex(cmdPtr);
+        uint32_t targetId = targetCh < 0 ? 0 : isMyNode ? myNodeInfo.my_node_num : findNodeByShortNameOrHex(cmdPtr);
 
-        auto node = nodeDB->getMeshNode(targetId);
-        if (!node || node->long_name[0] == '\0') {
+        auto node = targetCh < 0 ? nullptr : nodeDB->getMeshNode(targetId);
+        if (targetCh < 0) {
+            // replyMsg already says why
+        } else if (!node || node->long_name[0] == '\0') {
             snprintf(replyMsg, sizeof(replyMsg), "JT: Node %08x not in DB or invalid", targetId);
         } else {
             meshtastic_MeshPacket *np = (router) ? router->allocForSending() : nullptr;
@@ -9808,9 +9999,11 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
 
                 np->decoded.payload.size = pb_encode_to_bytes(np->decoded.payload.bytes, sizeof(np->decoded.payload.bytes), &meshtastic_User_msg, &user);
 
-                if (service) service->sendToMesh(np);
-                snprintf(replyMsg, sizeof(replyMsg), "JT: NodeInfo injected for !%08x on Ch:%d (%s)%s",
-                         targetId, targetCh, channels.getByIndex(targetCh).settings.name, isMqtt ? " [MQTT]" : "");
+                if (deferSend(np))
+                    snprintf(replyMsg, sizeof(replyMsg), "JT: NodeInfo injected for !%08x on Ch:%d (%s)%s", targetId, targetCh,
+                             channels.getByIndex(targetCh).settings.name, isMqtt ? " [MQTT]" : "");
+                else
+                    snprintf(replyMsg, sizeof(replyMsg), "JT: NodeInfo not sent: command queue full, try again.");
             }
         }
     }
@@ -9893,19 +10086,19 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             trace_reply_channel = mp.channel;
             traceReply = {isDM ? mp.from : 0xFFFFFFFF, mp.channel, replyId, toPhoneOnly, toPhoneOnly || !isDM};
             traceRouteModule->setNexusTraceCallback(onNexusTraceResult);
-            if (traceRouteModule->startTraceRoute(targetId)) {
-                uint8_t sync = 0;
-                int8_t pwr = 0x7F;
-                const bool tierHeard = meshtasticTxForSf((uint8_t)sf, sync, pwr);
-                // Queued but not sent yet: pin it before the radio picks it up
-                NexusTxHook::setOverride(traceRouteModule->getTracingRequestId(), (uint8_t)sf, pwr, sync, true);
-                snprintf(replyMsg, sizeof(replyMsg), "JT: Starting trace to !%08x on SF%u...%s", targetId, (unsigned)sf,
-                         tierHeard ? "" : "\nnote: no Meshtastic tier on that SF, main syncword");
+            // runOnce() starts it (TraceRouteModule sends from inside) and replies.
+            DeferredJob job;
+            job.kind = DeferredKind::Trace;
+            job.node = targetId;
+            job.sf = (uint8_t)sf;
+            job.reply = traceReply;
+            if (deferJob(job)) {
+                replySuppressed = true;
             } else {
                 trace_active = false;
                 trace_reply_to = 0;
                 traceRouteModule->setNexusTraceCallback(nullptr);
-                snprintf(replyMsg, sizeof(replyMsg), "JT: Trace failed to start");
+                snprintf(replyMsg, sizeof(replyMsg), "JT: Trace not started: command queue full, try again.");
             }
         }
     }
@@ -9948,12 +10141,17 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                 trace_reply_channel = mp.channel;
                 traceReply = {isDM ? mp.from : 0xFFFFFFFF, mp.channel, replyId, toPhoneOnly, toPhoneOnly || !isDM};
                 traceRouteModule->setNexusTraceCallback(onNexusTraceResult);
-                if (traceRouteModule->startTraceRoute(targetId)) {
-                    snprintf(replyMsg, sizeof(replyMsg), "JT: Starting trace to !%08x...", targetId);
+                // runOnce() starts it (TraceRouteModule sends from inside) and replies.
+                DeferredJob job;
+                job.kind = DeferredKind::Trace;
+                job.node = targetId;
+                job.reply = traceReply;
+                if (deferJob(job)) {
+                    replySuppressed = true;
                 } else {
                     trace_active = false;
-                    snprintf(replyMsg, sizeof(replyMsg), "JT: Trace failed to start");
                     trace_reply_to = 0;
+                    snprintf(replyMsg, sizeof(replyMsg), "JT: Trace not started: command queue full, try again.");
                 }
             }
         } else {
@@ -10165,7 +10363,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             appendPaging("SIGINT: RSSILOG, NETSCAN, CLIENTSCAN, FREQSCAN, NOISE, PPING, CHASH, DBINFO, MODULES, INFRA, RELAYS, SRELAY, SEARCHKEY, HOPSTATS, TRANSSTATS, CHANNELSTATS, SORTEDCHANNELSTATS, SORTEDPACKETSTATS, LORACHIPSTATS\n");
             appendPaging("SEND: TEXTC, DM, REDIRECT (R), SENDPOS, SENDNODE\n");
             appendPaging("ADMIN: SKEY, DM-FORWARD, SAVE, LOAD, BD, SETCHNAME, SETCHPSK, ADDCH, DELCH, SETROLE, VOLT, SPLIT, APC, SETPOWER, OKTOMQTT, BELL, PLAY, STARWARS, FULLCONFIGDUMP\n");
-            appendPaging("SYSTEM: SYS, HW, TELEMETRY, POS, INFO, COMPILATION, VAULT, STATS, SS, VS, HEAP, NODES, FNODE, GROUP, TIME, UTIL, PHONE, PMGT, SMI, GPIO, WIFIOTA, MCUINFO, SENSORS\n");
+            appendPaging("SYSTEM: SYS, HW, TELEMETRY, POS, INFO, COMPILATION, VAULT, STATS, SS, VS, HEAP, NODES, FNODE, GROUP, TIME, UTIL, PHONE, PMGT, SMI, GPIO, WIFIOTA, MCUINFO, SENSORS, TELEDIA\n");
             appendPaging("TARGETS: FAV, UNFAV, IGNORE, UNIGNORE, NIGN\n");
             appendPaging("STORAGE: LS, RM, CAT, FS\n");
 #if NEXUS_ENABLE_JENWAN
@@ -10184,12 +10382,18 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             appendPaging("TEXTSF <sf> <msg> / TEXTCSF <sf> <ch> <msg>: TEXT / TEXTC sent at <sf>.\nTRACESF <sf> <node>: TRACE sent at <sf>.\n");
             appendPaging("DM [!id|name] [msg]: Direct message.");
             snprintf(replyMsg, sizeof(replyMsg), "JT: Paging TEXT/SEND help...");
+        } else if (strcasecmp(sub, "TELEDIA") == 0) {
+            startPaging(mp.to == myNodeInfo.my_node_num ? mp.from : 0xFFFFFFFF, mp.channel, replyId, "Help TELEDIA");
+            appendPaging("TELEDIA: status. Daily telemetry, one compressed message per day on the Nexus channel (ESP32 + PSRAM).\n");
+            appendPaging("TELEDIA <series> <min|OFF> ...: TEMP INA VOLT CHUTIL AIRTIME INA2 INA3 VOLT2 VOLT3 MWH1 MWH2 MWH3\n");
+            appendPaging("TELEDIA TIME hh:mm | REPEAT ON|OFF | PORT TEXT|PRIVATE | SEND [n] | OFF | CLEAR\n");
+            appendPaging("PORT TEXT: \"TB:\" text, stock relays repeat it. PORT PRIVATE: PRIVATE_APP, hidden from phones.");
+            snprintf(replyMsg, sizeof(replyMsg), "JT: Paging TELEDIA help...");
         } else if (strcasecmp(sub, "FW") == 0) {
             startPaging(mp.to == myNodeInfo.my_node_num ? mp.from : 0xFFFFFFFF, mp.channel, replyId, "Help FIREWALL");
             appendPaging("Usage: FIREWALL | FW   -> Aggregated status (DROPS, OUTDROPS, HEX, INVALID, PRALLOW, PRBLOCK)\n");
-            appendPaging("Usage: FIREWALL <sec> | FW <sec>   -> Delegate to single section\n");
-            appendPaging("Sections: DROPS, OUTDROPS, INVALIDS, PRALLOW, PRBLOCK\n");
-            appendPaging("Output: paged (P1:, P2:, ...). Sub-sections run via internal handler dispatch.\n");
+            appendPaging("One section: send its own command (DROPS, OUTDROPS, INVALIDS, PRALLOW, PRBLOCK)\n");
+            appendPaging("Output: paged (P1:, P2:, ...).\n");
             appendPaging("Note: HEXDROPS / HEXOUTDROPS / FIREWALLSTATS are still standalone.");
             snprintf(replyMsg, sizeof(replyMsg), "JT: Paging FW help...");
         } else if (strcasecmp(sub, "DROP") == 0 || strcasecmp(sub, "FIREWALL") == 0 || strcasecmp(sub, "OUTDROP") == 0) {
@@ -10959,7 +11163,8 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                 tp->decoded.want_response = true;
                 tp->decoded.request_id = generatePacketId();
                 tp->decoded.payload.size = 0; // Standard Traceroute Start
-                if (service) service->sendToMesh(tp);
+            }
+            if (tp && deferSend(tp)) {
                 snprintf(replyMsg, sizeof(replyMsg), "JT: NETSCAN started. Collecting for 60s...");
             } else {
                 netscan_active = false; // nothing was sent: do not block the next NETSCAN for 60 s
@@ -11018,10 +11223,9 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                     size_t rLen = strlen(replyMsg);
                     memcpy(reply->decoded.payload.bytes, replyMsg, rLen);
                     reply->decoded.payload.size = rLen;
-
-                    // 4. Send to mesh - neighbors will repeat this specific ID
-                    if (service) service->sendToMesh(reply);
-
+                }
+                // 4. Send to mesh (from runOnce) - neighbors will repeat this specific ID
+                if (reply && deferSend(reply)) {
                     LOG_INFO("Nexus: ClientScan initialized for ID !%08x (%us)", (unsigned int)clientscan_target_id, (unsigned int)duration);
 
                     // The trigger packet above is the reply; do not send another.
@@ -11193,7 +11397,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                      (unsigned int)c.unknown_packet_threshold);
         } else {
             // Configuration Setters
-            meshtastic_ModuleConfig mc = meshtastic_ModuleConfig_init_default;
+            meshtastic_ModuleConfig &mc = scratchModuleConfig();
             mc.which_payload_variant = meshtastic_ModuleConfig_traffic_management_tag;
             mc.payload_variant.traffic_management = moduleConfig.traffic_management;
             bool valid = true;
@@ -11319,8 +11523,10 @@ if (strncasecmp(p, "DEDUP_INT ", 10) == 0) mc.payload_variant.traffic_management
                 if (mLen > sizeof(tp->decoded.payload.bytes)) mLen = sizeof(tp->decoded.payload.bytes);
                 memcpy(tp->decoded.payload.bytes, p, mLen);
                 tp->decoded.payload.size = mLen;
-                if (service) service->sendToMesh(tp);
-                snprintf(replyMsg, sizeof(replyMsg), "JT: DM sent to !%08x", (unsigned int)targetId);
+                if (deferSend(tp))
+                    snprintf(replyMsg, sizeof(replyMsg), "JT: DM sent to !%08x", (unsigned int)targetId);
+                else
+                    snprintf(replyMsg, sizeof(replyMsg), "JT: DM not sent: command queue full, try again.");
             }
         }
     }

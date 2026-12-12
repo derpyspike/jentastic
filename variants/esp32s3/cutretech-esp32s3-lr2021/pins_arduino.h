@@ -11,8 +11,13 @@
 static const uint8_t TX = -1;
 static const uint8_t RX = -1;
 
+#ifdef CUTRETECH_NO_I2C
+static const uint8_t SDA = -1;
+static const uint8_t SCL = -1;
+#else
 static const uint8_t SDA = 43;
 static const uint8_t SCL = 44;
+#endif
 
 static const uint8_t SS = 5;
 static const uint8_t SCK = 7;

@@ -10,6 +10,11 @@
 // in front of it, an operator would read one thing in SETROLESF and get another on air. A vault value the commands
 // cannot produce (a damaged file) must not become a role.
 //
+// Also under test: nexus::corePortsOnlyApplies(), the rule Router::handleReceived uses to decide whether the
+// CORE_PORTNUMS_ONLY port filter applies to a decoded packet. Nexus (trusted) channels are exempt, so traffic on ports
+// the filter drops (PRIVATE_APP: TELEDIA PORT PRIVATE) is still handled and relayed there. Without the exemption a relay
+// in CORE_PORTNUMS_ONLY silently drops it; with the mode test lost, every node would filter or none would.
+//
 // Regressions guarded: RAM not winning over saved; a saved set leaving the RAM test active; RAM OFF clearing the saved
 // value; saved OFF leaving the RAM test; SF4 / SF13 accepted; roles other than CLIENT/MUTE/ROUTER/LATE/BASE accepted.
 #include "Arduino.h"
@@ -88,6 +93,19 @@ static void test_sfRelay_vaultValuesLimitedToWhatCommandsSet(void)
     TEST_ASSERT_FALSE(SfRelayPolicy::validMode(meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY + 1));
 }
 
+static void test_corePorts_filter_only_in_that_mode(void)
+{
+    TEST_ASSERT_TRUE(nexus::corePortsOnlyApplies(meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY, false));
+    TEST_ASSERT_FALSE(nexus::corePortsOnlyApplies(meshtastic_Config_DeviceConfig_RebroadcastMode_ALL, false));
+    TEST_ASSERT_FALSE(nexus::corePortsOnlyApplies(meshtastic_Config_DeviceConfig_RebroadcastMode_LOCAL_ONLY, false));
+}
+
+static void test_corePorts_nexus_channel_exempt(void)
+{
+    TEST_ASSERT_FALSE(nexus::corePortsOnlyApplies(meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY, true));
+    TEST_ASSERT_FALSE(nexus::corePortsOnlyApplies(meshtastic_Config_DeviceConfig_RebroadcastMode_ALL, true));
+}
+
 void setup()
 {
     delay(10);
@@ -102,6 +120,8 @@ void setup()
     RUN_TEST(test_sfRelay_savedOffClearsBoth);
     RUN_TEST(test_sfRelay_onlySf5To12);
     RUN_TEST(test_sfRelay_vaultValuesLimitedToWhatCommandsSet);
+    RUN_TEST(test_corePorts_filter_only_in_that_mode);
+    RUN_TEST(test_corePorts_nexus_channel_exempt);
     exit(UNITY_END());
 }
 

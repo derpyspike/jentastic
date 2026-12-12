@@ -9,6 +9,7 @@
 
 #include "modules/NexusModule.h"
 #include "modules/NexusTxHook.h"
+#include "modules/NexusTeleDia.h"
 #include "mesh/NexusSfRelay.h"
 
 /*
@@ -789,6 +790,8 @@ bool NexusModule::wantPacket(const meshtastic_MeshPacket *p) {
         return true;
     }
 
+    // TELEDIA parts also come on PRIVATE_APP (handleReceived relays, logs and stops them)
+    if (::nexus::teledia::isPart(*p) && isNexusChannel(p->channel)) return true;
     if (p->decoded.portnum == meshtastic_PortNum_TEXT_MESSAGE_APP) return true;
     if (p->decoded.portnum == meshtastic_PortNum_ADMIN_APP) return true;
     if (p->decoded.portnum == meshtastic_PortNum_POSITION_APP) return true;
@@ -2137,6 +2140,17 @@ static bool heardDirectZeroHop(const meshtastic_MeshPacket &mp)
 }
 
 ProcessMessage NexusModule::handleReceived(const meshtastic_MeshPacket &mp) {
+    // TELEDIA (daily telemetry part on a Nexus channel): relayed like any packet, written to the log for the PC, never
+    // handed to the phone. STOP skips RoutingModule, which is what relays and delivers to the phone, so relay here.
+    if (::nexus::teledia::isPart(mp) && isNexusChannel(mp.channel)) {
+        if (mp.from != 0 && !isFromUs(&mp)) {
+            if (router)
+                router->sniffForRelay(&mp);
+            ::nexus::teledia::handleRx(mp);
+        }
+        return ProcessMessage::STOP;
+    }
+
     // Nexus: auto Zero-Hop masks (2026-10-07) - traffic-driven AND direct
     // only: on a packet heard with zero hops from a LoRa neighbour, look the
     // SENDER up in NodeDB (single lookup, no sweep) and set its role bit in the
@@ -2893,6 +2907,16 @@ void NexusModule::applyTS(uint32_t *traceId) {
 int32_t NexusModule::runOnce() {
     uint32_t now = Time::getMillis();
 
+#if NEXUS_ENABLE_TELEDIA
+    {
+        int teleDiaChannel = -1;
+        for (uint32_t i = 0; i < MAX_NUM_CHANNELS && teleDiaChannel < 0; i++)
+            if (isNexusChannel(i))
+                teleDiaChannel = (int)i;
+        ::nexus::teledia::tick(teleDiaChannel);
+    }
+#endif
+
 #if NEXUS_ENABLE_MICRORETICULUM
     // Keep the native RNS stack in step with the persisted RNode persona. A
     // failed start is retried slowly rather than allocating every tick.
@@ -2955,6 +2979,9 @@ int32_t NexusModule::runOnce() {
         }
         pendingReply.active = false;
     }
+
+    // 1.2 Sends and other heavy work queued by commands (see deferJob()).
+    runDeferredJobs();
 
     // 1.5 Nexus LORACHIPSTATS: 1 Hz chip-state sampling (self-throttled inside,
     // so the early setIntervalFromNow() wakeups don't skew the sample rate).
@@ -3571,8 +3598,9 @@ void NexusModule::onRebroadcastPacket(const meshtastic_MeshPacket *rxp, meshtast
         // Multi-SF tiers are a same-carrier protocol system, not the frequency
         // split bridge. Meshtastic traffic uses the configured Meshtastic tier.
         const nexus::TierConfig *tier = multiSFTxTierForChannel(txp->channel);
-        if (tier && (tier->sf != NexusTxHook::homeSf(rif) || tier->syncword != rif->getSyncWord()))
-            NexusTxHook::setOverride(txp->id, tier->sf, tier->tx_power, tier->syncword);
+        const uint8_t sync = tier ? meshtasticTierTxSync(tier->syncword) : 0;
+        if (tier && (tier->sf != NexusTxHook::homeSf(rif) || sync != rif->getSyncWord()))
+            NexusTxHook::setOverride(txp->id, tier->sf, tier->tx_power, sync);
         return;
     }
 
@@ -3669,6 +3697,14 @@ void NexusModule::noteTierRequest(const meshtastic_MeshPacket *p)
     tierRequestNext = (uint8_t)((tierRequestNext + 1) % TIER_REQUEST_RING);
 }
 
+uint8_t NexusModule::meshtasticTierTxSync(uint8_t tierSync) const
+{
+    // RadioLibInterface's own syncWord is the Meshtastic word; LR20x0's getSyncWord() returns the TIER main word.
+    const RadioLibInterface *rli = RadioLibInterface::instance;
+    const uint8_t meshtasticSync = rli ? rli->RadioLibInterface::getSyncWord() : 0x2B;
+    return nexus::tierTxSyncword(tierSync, nexus::TIER_MESHTASTIC, meshtasticSync);
+}
+
 bool NexusModule::meshtasticTxForSf(uint8_t sf, uint8_t &syncword, int8_t &power) const
 {
     syncword = 0; // 0 = leave the main syncword
@@ -3677,14 +3713,14 @@ bool NexusModule::meshtasticTxForSf(uint8_t sf, uint8_t &syncword, int8_t &power
         return true;
     RadioInterface *rif = router ? router->getInterface() : nullptr;
     if (sf == NexusTxHook::homeSf(rif) && nexus::tierCarriesProtocol(multiSFConfig.main_protocol, nexus::TIER_MESHTASTIC)) {
-        syncword = multiSFConfig.main_syncword;
+        syncword = meshtasticTierTxSync(multiSFConfig.main_syncword);
         power = multiSFConfig.main_tx_power;
         return true;
     }
     for (uint8_t i = 0; i < multiSFConfig.side_count; ++i) {
         const nexus::TierConfig &t = multiSFConfig.side[i];
         if (t.enabled && t.sf == sf && nexus::tierCarriesProtocol(t.protocol, nexus::TIER_MESHTASTIC)) {
-            syncword = t.syncword;
+            syncword = meshtasticTierTxSync(t.syncword);
             power = t.tx_power;
             return true;
         }
@@ -3704,10 +3740,10 @@ bool NexusModule::tierReplyTx(uint32_t requestId, uint32_t to, uint8_t &sf, uint
         sf = r.sfTier & 0x0F;
         const uint8_t tier = r.sfTier >> 4;
         if (tier == 0) {
-            syncword = multiSFConfig.main_syncword;
+            syncword = meshtasticTierTxSync(multiSFConfig.main_syncword);
             power = multiSFConfig.main_tx_power;
         } else if (tier - 1 < multiSFConfig.side_count) {
-            syncword = multiSFConfig.side[tier - 1].syncword;
+            syncword = meshtasticTierTxSync(multiSFConfig.side[tier - 1].syncword);
             power = multiSFConfig.side[tier - 1].tx_power;
         } else {
             return false; // tiers changed since the request came in
@@ -3744,8 +3780,9 @@ void NexusModule::onClientSendPacket(meshtastic_MeshPacket *p)
 
     if (multiSFConfig.enabled) {
         const nexus::TierConfig *tier = multiSFTxTierForChannel(p->channel);
-        if (tier && (tier->sf != NexusTxHook::homeSf(rif) || tier->syncword != rif->getSyncWord()))
-            NexusTxHook::setOverride(p->id, tier->sf, tier->tx_power, tier->syncword);
+        const uint8_t sync = tier ? meshtasticTierTxSync(tier->syncword) : 0;
+        if (tier && (tier->sf != NexusTxHook::homeSf(rif) || sync != rif->getSyncWord()))
+            NexusTxHook::setOverride(p->id, tier->sf, tier->tx_power, sync);
         return;
     }
 

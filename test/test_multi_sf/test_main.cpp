@@ -10,6 +10,10 @@
 //   - makeMadridPreset() / makeCataloniaPreset() produce exactly those tables;
 //     both default Meshtastic TX to SF7.
 //   - Catalonia's SF7 is TRIPLESHARED on the 0x1B hybrid (Meshtastic + MeshCore).
+//   - tierTxSyncword(): the 0x1B hybrid is RX-only. Catalonia's SF7 sends MeshCore and
+//     RNode with 0x12 and Meshtastic with the radio's Meshtastic word; any other tier word
+//     is sent as configured. Without this a CAT node keys up on 0x1B, which no 0x12 or
+//     0x2B receiver accepts: it hears the mesh but nothing it relays or sends is heard.
 //   - the shared tier types: DOUBLESHARED carries RNode + MeshCore on one detector,
 //     TRIPLESHARED carries Meshtastic too, and only the latter can be the Meshtastic
 //     TX tier by itself.
@@ -221,6 +225,28 @@ static void test_doubleshared_cannot_be_meshtastic_tx(void)
     TEST_ASSERT_EQUAL_STRING("Meshtastic TX slot is not a Meshtastic tier", reason);
 }
 
+static void test_catalonia_sf7_sends_each_protocol_on_its_own_word(void)
+{
+    MultiSFConfig cfg;
+    makeCataloniaPreset(cfg);
+    const uint8_t sf7 = cfg.side[1].syncword;
+    TEST_ASSERT_EQUAL_HEX8(0x12, tierTxSyncword(sf7, TIER_MESHCORE, 0x2B));
+    TEST_ASSERT_EQUAL_HEX8(0x12, tierTxSyncword(sf7, TIER_RNODE, 0x2B));
+    TEST_ASSERT_EQUAL_HEX8(0x2B, tierTxSyncword(sf7, TIER_MESHTASTIC, 0x2B));
+    TEST_ASSERT_EQUAL_HEX8(0x34, tierTxSyncword(sf7, TIER_MESHTASTIC, 0x34)); // operator SETSYNCWORD
+}
+
+static void test_plain_tier_word_sent_as_configured(void)
+{
+    MultiSFConfig cfg;
+    makeMadridPreset(cfg);
+    TEST_ASSERT_EQUAL_HEX8(0x12, tierTxSyncword(cfg.main_syncword, TIER_RNODE, 0x2B));
+    TEST_ASSERT_EQUAL_HEX8(0x2B, tierTxSyncword(cfg.side[1].syncword, TIER_MESHTASTIC, 0x34));
+    TEST_ASSERT_EQUAL_HEX8(0x12, tierTxSyncword(cfg.side[2].syncword, TIER_MESHCORE, 0x2B));
+    // a shared tier on a real word (private Meshtastic on 0x12) keeps it for every protocol
+    TEST_ASSERT_EQUAL_HEX8(0x12, tierTxSyncword(0x12, TIER_MESHTASTIC, 0x2B));
+}
+
 void setup()
 {
     UNITY_BEGIN();
@@ -238,6 +264,8 @@ void setup()
     RUN_TEST(test_doubleshared_tier_valid);
     RUN_TEST(test_tripleshared_can_be_meshtastic_tx);
     RUN_TEST(test_doubleshared_cannot_be_meshtastic_tx);
+    RUN_TEST(test_catalonia_sf7_sends_each_protocol_on_its_own_word);
+    RUN_TEST(test_plain_tier_word_sent_as_configured);
     exit(UNITY_END());
 }
 

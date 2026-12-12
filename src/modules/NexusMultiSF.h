@@ -65,6 +65,20 @@ inline bool isSharedTier(uint8_t tierProtocol)
     return tierProtocol == TIER_DOUBLESHARED || tierProtocol == TIER_TRIPLESHARED;
 }
 
+/// RX-only hybrid word (0x12's first sync symbol, 0x2B's second): one detector hears both networks.
+static constexpr uint8_t TIER_HYBRID_SYNCWORD = 0x1B;
+static constexpr uint8_t TIER_JENCORE_SYNCWORD = 0x12;
+
+/// Sync word to send `protocol` with on a tier whose detector listens on `tierSync`. A 0x12 or 0x2B receiver matches
+/// both sync symbols and drops a 0x1B frame, so on the hybrid word each protocol keeps its own: `meshtasticSync`
+/// (0x2B or the operator override) for Meshtastic, 0x12 for RNode and MeshCore.
+inline uint8_t tierTxSyncword(uint8_t tierSync, uint8_t protocol, uint8_t meshtasticSync)
+{
+    if (tierSync != TIER_HYBRID_SYNCWORD)
+        return tierSync;
+    return protocol == TIER_MESHTASTIC ? meshtasticSync : TIER_JENCORE_SYNCWORD;
+}
+
 inline uint8_t tierDetectionFactor(uint8_t sf)
 {
     if (sf < 5 || sf > 12)
