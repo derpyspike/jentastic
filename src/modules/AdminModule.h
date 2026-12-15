@@ -64,6 +64,8 @@ class AdminModule : public ProtobufModule<meshtastic_AdminMessage>, public Obser
     bool sessionPasskeyValid = false; // separate flag: millis() 0 at boot is a valid issue time
 
     void saveChanges(int saveWhat, bool shouldReboot = true);
+    /// Pin our position to these coordinates, save it and broadcast it (set_fixed_position, /nexus SETCONFIG LOC).
+    NOINLINE void setFixedPosition(const meshtastic_Position &position);
 
     /**
      * Getters

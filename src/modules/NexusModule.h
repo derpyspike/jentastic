@@ -1302,15 +1302,16 @@ private:
     // Work a command asks for that goes through the router (send a packet, start a trace) or is
     // stack-heavy (BSAVE/BLOAD). The command dispatcher runs ~2 KB deep, and a send from there
     // loops broadcasts back through every module on top of it; runOnce() runs these at top level.
-    enum class DeferredKind : uint8_t { Packet, Position, Trace, BackupSave, BackupLoad, Command };
+    enum class DeferredKind : uint8_t { Packet, Position, FixedPosition, Trace, BackupSave, BackupLoad, Command };
     struct DeferredJob {
         DeferredKind kind = DeferredKind::Packet;
         meshtastic_MeshPacket *packet = nullptr; // Packet: owned by the queue until sent; Command: copy of the request
-        uint32_t node = 0;                       // Position: destination; Trace: target; Command: reply id
+        uint32_t node = 0;   // Position: destination; FixedPosition: latitude; Trace: target; Command: reply id
+        int32_t lon = 0;     // FixedPosition: longitude, 1e-7 degrees like the latitude
         uint8_t channel = 0;                     // Position
         uint8_t sf = 0;                          // Trace: request pinned to this SF, 0 = none
-        ReplyContext reply;                      // Trace, BackupSave, BackupLoad
-        char *command = nullptr;                 // Command: heap copy of the text, freed after the run
+        ReplyContext reply;                      // every kind but Command
+        char *command = nullptr; // heap copy, freed after the run. Command: the text; sends: the reply if it goes out
         uint8_t depth = 0;                       // Command: nesting depth it runs at
         bool isBroadcast = false;                // Command
         bool toPhoneOnly = false;                // Command
@@ -1326,8 +1327,14 @@ private:
                       bool toPhoneOnly, int depth);
     void runDeferredJobs();
     void runDeferredJob(const DeferredJob &job);
+    // Set by a command whose queued job decides the outcome: finishNexusCommandReply() then hands the reply to that job.
+    bool replyAwaitsJob = false;
+    bool attachReplyToJob(const ReplyContext &context, const char *text);
+    void confirmJob(const DeferredJob &job, const char *failure);
 
   public:
+    // Set by Router when the output firewall drops a packet: sendToMesh() still returns OK then.
+    bool outputBlocked = false;
     // Queue p for runOnce() to send; the queue owns it from here. False (p released) when full.
     bool deferSend(meshtastic_MeshPacket *p);
 

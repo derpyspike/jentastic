@@ -676,6 +676,7 @@ ErrorCode Router::send(meshtastic_MeshPacket *p)
     if (meshtastic::nexusModule) {
         if (meshtastic::nexusModule->shouldDropOutput(*p)) {
             LOG_INFO("Nexus: Output Firewall blocking packet %u", p->id);
+            meshtastic::nexusModule->outputBlocked = true;
             packetPool.release(p);
             return meshtastic_Routing_Error_NONE;
         }

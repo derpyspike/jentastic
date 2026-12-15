@@ -622,20 +622,7 @@ bool AdminModule::handleReceivedProtobuf(const meshtastic_MeshPacket &mp, meshta
 
     case meshtastic_AdminMessage_set_fixed_position_tag: {
         LOG_INFO("Client got set_fixed_position");
-        const meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(nodeDB->getNodeNum());
-        // Route the fixed position through updatePosition so it lands in the
-        // satellite map (or, on builds with PositionDB excluded, just sets
-        // localPosition for the local broadcast path).
-        nodeDB->updatePosition(node->num, r->set_fixed_position, RX_SRC_LOCAL);
-        nodeDB->setLocalPosition(r->set_fixed_position);
-        config.position.fixed_position = true;
-        saveChanges(SEGMENT_NODEDATABASE | SEGMENT_CONFIG, false);
-#if !MESHTASTIC_EXCLUDE_GPS
-        if (gps != nullptr)
-            gps->enable();
-        // Send our new fixed position to the mesh for good measure
-        positionModule->sendOurPosition();
-#endif
+        setFixedPosition(r->set_fixed_position);
         break;
     }
     case meshtastic_AdminMessage_remove_fixed_position_tag: {
@@ -1898,6 +1885,23 @@ void AdminModule::expireStaleEditTransaction()
     if (segments)
         saveChanges(segments, false);
     flushChannelWarnings();
+}
+
+void AdminModule::setFixedPosition(const meshtastic_Position &position)
+{
+    // Route the fixed position through updatePosition so it lands in the
+    // satellite map (or, on builds with PositionDB excluded, just sets
+    // localPosition for the local broadcast path).
+    nodeDB->updatePosition(nodeDB->getNodeNum(), position, RX_SRC_LOCAL);
+    nodeDB->setLocalPosition(position);
+    config.position.fixed_position = true;
+    saveChanges(SEGMENT_NODEDATABASE | SEGMENT_CONFIG, false);
+#if !MESHTASTIC_EXCLUDE_GPS
+    if (gps != nullptr)
+        gps->enable();
+    // Send our new fixed position to the mesh for good measure
+    positionModule->sendOurPosition();
+#endif
 }
 
 void AdminModule::saveChanges(int saveWhat, bool shouldReboot)

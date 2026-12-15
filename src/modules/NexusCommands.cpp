@@ -47,7 +47,9 @@
 #elif HAS_BLUETOOTH && defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_BLUETOOTH
 #include <BLEDevice.h> // /nexus BLE
 #endif
+#include "NexusReplyCheck.h"
 #include "NexusVoltRuleCheck.h"
+#include "PositionPrecision.h"
 #if NEXUS_ENABLE_EXTERNAL_FLASH && defined(ARCH_NRF52)
 #include "platform/nrf52/NexusExtStorage.h"
 #endif
@@ -445,7 +447,7 @@ static void nexus_base64_encode(char *out, const uint8_t *in, size_t in_len, boo
     out[j] = '\0';
 }
 
-// Protobuf scratch for the command chain. These four structs are 216-480 B each and their lifetimes overlap in
+// Protobuf scratch for the command chain. These structs are 216-480 B each and their lifetimes overlap in
 // SETCONFIG, so as locals they cost every /nexus command ~1.5 KB of an 8 KB loop stack. Commands run on the main
 // task only, one arm per call, and no arm keeps one across a nested handleNexusCommand(). Each call hands back the
 // same object reset to its defaults: never hold two of one type at once.
@@ -460,20 +462,6 @@ static meshtastic_ModuleConfig &scratchModuleConfig()
 {
     static const meshtastic_ModuleConfig fresh = meshtastic_ModuleConfig_init_default;
     static meshtastic_ModuleConfig scratch;
-    scratch = fresh;
-    return scratch;
-}
-static meshtastic_AdminMessage &scratchAdminMessage()
-{
-    static const meshtastic_AdminMessage fresh = meshtastic_AdminMessage_init_default;
-    static meshtastic_AdminMessage scratch;
-    scratch = fresh;
-    return scratch;
-}
-static meshtastic_MeshPacket &scratchPacket()
-{
-    static const meshtastic_MeshPacket fresh = meshtastic_MeshPacket_init_default;
-    static meshtastic_MeshPacket scratch;
     scratch = fresh;
     return scratch;
 }
@@ -543,11 +531,48 @@ bool NexusModule::deferSend(meshtastic_MeshPacket *p)
         return false;
     DeferredJob job;
     job.packet = p;
-    if (deferJob(job))
+    if (deferJob(job)) {
+        replyAwaitsJob = true;
         return true;
+    }
     LOG_WARN("Nexus: deferred send queue full, dropping packet 0x%08x", p->id);
     packetPool.release(p);
     return false;
+}
+
+bool NexusModule::attachReplyToJob(const ReplyContext &context, const char *text)
+{
+    char *copy = strdup(text);
+    if (!copy)
+        return false;
+    concurrency::LockGuard g(&deferredJobLock);
+    if (deferredJobCount == 0) {
+        free(copy);
+        return false;
+    }
+    DeferredJob &job = deferredJobs[(deferredJobHead + deferredJobCount - 1) % kDeferredJobSlots];
+    job.reply = context;
+    job.command = copy;
+    return true;
+}
+
+// Answers for a job that has run: the reply its command prepared, or why that reply would be wrong.
+void NexusModule::confirmJob(const DeferredJob &job, const char *failure)
+{
+    if (!job.command)
+        return;
+    char msg[NEXUS_MAX_REPLY];
+    const char *body = strstr(job.command, "JT"); // the signature emoji comes before it
+    if (failure)
+        snprintf(msg, sizeof(msg), "%.*sJT: %s: %s", body ? (int)(body - job.command) : 0, job.command,
+                 job.kind == DeferredKind::FixedPosition ? "Not set" : "Not sent", failure);
+    else
+        snprintf(msg, sizeof(msg), "%s", job.command);
+    free(job.command);
+    if (job.reply.copyToPhone)
+        sendToPhone(job.reply.to, job.reply.channel, job.reply.replyId, msg, strlen(msg));
+    if (!job.reply.phoneOnly)
+        queueMeshReply(job.reply.to, job.reply.channel, job.reply.replyId, msg, strlen(msg), false, true);
 }
 
 // Called from runOnce(): one job at a time, outside the lock, so a job may queue another.
@@ -572,21 +597,50 @@ void NexusModule::runDeferredJob(const DeferredJob &job)
 {
     char msg[NEXUS_MAX_REPLY];
     switch (job.kind) {
-    case DeferredKind::Packet:
+    case DeferredKind::Packet: {
+        const bool toUs = isToUs(job.packet);
+        const bool isNetscan = job.packet->decoded.portnum == meshtastic_PortNum_TRACEROUTE_APP;
+        const bool txOff = !config.lora.tx_enabled || config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_UNSET;
+        outputBlocked = false;
+        int err = ERRNO_NO_INTERFACES;
         if (service)
-            service->sendToMesh(job.packet);
+            err = service->sendToMesh(job.packet);
         else
             packetPool.release(job.packet);
+        const char *failure = nexus::sendFailure(err, outputBlocked, txOff, toUs);
+#if !NEXUS_COMMAND_EXCLUDE_NETSCAN
+        if (failure && isNetscan)
+            netscan_active = false; // nothing was sent: do not collect for 60 s
+#endif
+        confirmJob(job, failure);
         return;
+    }
     case DeferredKind::Command:
         handleNexusCommand(*job.packet, job.command, job.isBroadcast, job.node, job.toPhoneOnly, job.depth);
         packetPool.release(job.packet);
         free(job.command);
         return;
     case DeferredKind::Position:
-        if (positionModule)
-            positionModule->sendOurPosition(job.node, false, job.channel);
+        outputBlocked = false;
+        if (!positionModule || !positionModule->sendOurPosition(job.node, false, job.channel))
+            confirmJob(job, getPositionPrecisionForChannel((uint8_t)job.channel) == 0 ? "this channel does not share position"
+                                                                                      : "no position yet, or transmitter off");
+        else
+            confirmJob(job, outputBlocked ? "blocked by OUTDROP" : nullptr);
         return;
+    case DeferredKind::FixedPosition: {
+        meshtastic_Position position = meshtastic_Position_init_default;
+        position.has_latitude_i = position.has_longitude_i = true;
+        position.latitude_i = (int32_t)job.node;
+        position.longitude_i = job.lon;
+        position.location_source = meshtastic_Position_LocSource_LOC_MANUAL;
+        position.time = getValidTime(RTCQualityFromNet);
+        adminModule->setFixedPosition(position);
+        const bool isSet = config.position.fixed_position && localPosition.latitude_i == position.latitude_i &&
+                           localPosition.longitude_i == position.longitude_i;
+        confirmJob(job, isSet ? nullptr : "the position did not change");
+        return;
+    }
     case DeferredKind::Trace:
         if (traceRouteModule && traceRouteModule->startTraceRoute(job.node)) {
             if (job.sf) {
@@ -685,11 +739,11 @@ static uint8_t parseJenCoreTraceSize(const char *arg, const char *&rest)
 //
 // Priority BACKGROUND so it doesn't preempt normal node chatter. Channel
 // defaults to 0 (StatusMessageModule always sends on Ch 0).
-static void sendNexusStatusMessage(const char *text, uint8_t channel = 0)
+static bool sendNexusStatusMessage(const char *text, uint8_t channel = 0)
 {
-    if (!router || !service || !text || *text == '\0') return;
+    if (!router || !service || !text || *text == '\0') return false;
     meshtastic_MeshPacket *p = router->allocForSending();
-    if (!p) return;
+    if (!p) return false;
     meshtastic_StatusMessage sm = meshtastic_StatusMessage_init_zero;
     strncpy(sm.status, text, sizeof(sm.status));
     sm.status[sizeof(sm.status) - 1] = '\0'; // ensure null termination
@@ -702,9 +756,9 @@ static void sendNexusStatusMessage(const char *text, uint8_t channel = 0)
     p->priority = meshtastic_MeshPacket_Priority_BACKGROUND;
     p->channel = channel;
     if (meshtastic::nexusModule)
-        meshtastic::nexusModule->deferSend(p); // only commands call this; runOnce() sends it
-    else
-        packetPool.release(p);
+        return meshtastic::nexusModule->deferSend(p); // only commands call this; runOnce() sends it
+    packetPool.release(p);
+    return false;
 }
 
 #if NEXUS_ENABLE_JENWAN
@@ -1145,6 +1199,7 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
         return; // Silent ignore to prevent mass-wiping a network
     }
     replySuppressed = false;
+    replyAwaitsJob = false;
     dispatchNexusCommand(mp, cmd, isBroadcast, replyId, toPhoneOnly, redirect_depth, isDM);
     finishNexusCommandReply(mp, cmd, replyId, toPhoneOnly, isDM, pagingGenerationBefore);
 }
@@ -4385,25 +4440,17 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             setBase = true;
         }
         else if (strncasecmp(p, "LOC", 3) == 0) {
-            const char *comma = strchr(valStr, ',');
-            if (comma) {
-                float lat = atof(valStr);
-                float lon = atof(comma + 1);
-                if (adminModule) {
-                    meshtastic_AdminMessage &am = scratchAdminMessage();
-                    am.which_payload_variant = meshtastic_AdminMessage_set_fixed_position_tag;
-                    am.set_fixed_position.latitude_i = (int32_t)(lat * 1e7);
-                    am.set_fixed_position.longitude_i = (int32_t)(lon * 1e7);
-                    am.set_fixed_position.time = getTime();
-
-                    meshtastic_MeshPacket &dummyPacket = scratchPacket();
-                    adminModule->handleReceivedProtobuf(dummyPacket, &am);
-
-                    snprintf(replyMsg, sizeof(replyMsg), "JT: Manual location set to %.5f,%.5f", lat, lon);
-                    valid = true;
-                } else valid = false;
-            } else {
-                valid = false;
+            DeferredJob job; // runOnce() saves and broadcasts it, then replies
+            job.kind = DeferredKind::FixedPosition;
+            int32_t lat = 0;
+            valid = adminModule && nexus::parseLatLon(valStr, lat, job.lon);
+            if (valid) {
+                job.node = (uint32_t)lat;
+                replyAwaitsJob = deferJob(job);
+                if (replyAwaitsJob)
+                    snprintf(replyMsg, sizeof(replyMsg), "JT: Manual location set to %.5f,%.5f", lat * 1e-7, job.lon * 1e-7);
+                else
+                    snprintf(replyMsg, sizeof(replyMsg), "JT: Location not set: command queue full, try again.");
             }
         }
         else {
@@ -8712,8 +8759,12 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         if (!p || *p == '\0') {
             snprintf(replyMsg, sizeof(replyMsg), "JT: Empty status text");
         } else {
-            sendNexusStatusMessage(p);
-            snprintf(replyMsg, sizeof(replyMsg), "JT: Status sent (%zu chars)", strlen(p));
+            const size_t len = strlen(p), sent = std::min(len, sizeof(meshtastic_StatusMessage::status) - 1);
+            if (sendNexusStatusMessage(p))
+                snprintf(replyMsg, sizeof(replyMsg), "JT: Status sent (%u chars%s)", (unsigned)sent,
+                         sent < len ? ", cut to the maximum" : "");
+            else
+                snprintf(replyMsg, sizeof(replyMsg), "JT: Status not sent: command queue full, try again.");
         }
     }
 #if !NEXUS_COMMAND_EXCLUDE_PACKETSTATS
@@ -8747,8 +8798,9 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             if (nexus_port_stats[i] > 0) activeCount++;
         }
         if (activeCount == 0) {
-            sendNexusStatusMessage("PS: no traffic recorded");
-            snprintf(replyMsg, sizeof(replyMsg), "JT: Status sent (no traffic)");
+            snprintf(replyMsg, sizeof(replyMsg), sendNexusStatusMessage("PS: no traffic recorded")
+                                                     ? "JT: Status sent (no traffic)"
+                                                     : "JT: Status not sent: command queue full, try again.");
         } else {
             // Collect active ports, sort desc by pkts (asc by id as tiebreak).
             struct PortEntry { uint8_t id; uint32_t pkts; };
@@ -8806,11 +8858,11 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                     rowsAdded++;
                 }
                 smsg[off2] = '\0';
-                sendNexusStatusMessage(smsg);
-                snprintf(replyMsg, sizeof(replyMsg),
-                         "JT: Status sent (%u of %u active ports, %s)",
-                         (unsigned)rowsAdded,
-                         (unsigned)activeCount, overflowed ? "truncated" : "exact");
+                if (sendNexusStatusMessage(smsg))
+                    snprintf(replyMsg, sizeof(replyMsg), "JT: Status sent (%u of %u active ports, %s)", (unsigned)rowsAdded,
+                             (unsigned)activeCount, overflowed ? "truncated" : "exact");
+                else
+                    snprintf(replyMsg, sizeof(replyMsg), "JT: Status not sent: command queue full, try again.");
                 delete[] entries;
             }
         }
@@ -9982,7 +10034,8 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             job.kind = DeferredKind::Position;
             job.node = isDM ? mp.from : NODENUM_BROADCAST;
             job.channel = mp.channel;
-            if (deferJob(job))
+            replyAwaitsJob = deferJob(job);
+            if (replyAwaitsJob)
                 snprintf(replyMsg, sizeof(replyMsg), "JT: Position injected to %s", isDM ? "DM" : "Channel");
             else
                 snprintf(replyMsg, sizeof(replyMsg), "JT: Position not sent: command queue full, try again.");
@@ -12084,6 +12137,12 @@ void NexusModule::finishNexusCommandReply(const meshtastic_MeshPacket &mp, const
         }
         // else: skip the prepend; reply is already at the buffer cap.
     }
+
+    // A queued job decides whether this reply is true: it sends it, or why it failed (confirmJob).
+    const uint32_t jobReplyTo = !isDM ? NODENUM_BROADCAST : mp.from ? mp.from : myNodeInfo.my_node_num;
+    if (replyAwaitsJob && replyMsg[0] != '\0' &&
+        attachReplyToJob({jobReplyTo, mp.channel, replyId, toPhoneOnly, toPhoneOnly || !isDM}, replyMsg))
+        replyMsg[0] = '\0';
 
     // Send the reply back to the sender via TEXT_MESSAGE_APP
     if (strlen(replyMsg) > 0) {
