@@ -540,6 +540,44 @@ bool NexusModule::deferSend(meshtastic_MeshPacket *p)
     return false;
 }
 
+// Changes staged within the same 5 s add up: the second starts from the one waiting, not from what the radio runs.
+meshtastic_Config_LoRaConfig &NexusModule::stageLoRaConfig()
+{
+    if (!pendingLoRaConfig) {
+        memset(&pendingConfig, 0, sizeof(pendingConfig));
+        pendingConfig.which_payload_variant = meshtastic_Config_lora_tag;
+        pendingConfig.payload_variant.lora = config.lora;
+    }
+    pendingLoRaConfig = true;
+    pendingLoRaApplyAt = Time::getMillis() + 5000;
+    setIntervalFromNow(50);
+    return pendingConfig.payload_variant.lora;
+}
+
+// AdminModule replaces a bandwidth the region can't hold with the region's default, so refuse it here and say so.
+static bool bandwidthTooWide(meshtastic_Config_LoRaConfig_RegionCode code, uint16_t bwCode, char *reply, size_t replySize)
+{
+    const RegionInfo *region = getRegion(code);
+    const float spanKHz = (region->freqEnd - region->freqStart) * 1000.0f;
+    const float slotKHz = clampBandwidthKHz(bwCodeToKHz(bwCode)) + (region->profile->spacing + region->profile->padding * 2) * 1000.0f;
+    if (slotKHz <= spanKHz + 0.5f)
+        return false;
+    snprintf(reply, replySize, "JT: Not set: %s is %.0f kHz wide, too narrow for %.0f kHz.", region->name, spanKHz,
+             bwCodeToKHz(bwCode));
+    return true;
+}
+
+// A frequency outside the radio's bands is refused by the driver, which leaves the radio down until a reboot.
+static bool bandMissing(float freqMHz, char *reply, size_t replySize)
+{
+    RadioLibInterface *radio = RadioLibInterface::instance;
+    const bool is24 = freqMHz > 1000.0f;
+    if (!radio || (is24 ? radio->wideLora() : radio->supportsSubGhz()))
+        return false;
+    snprintf(reply, replySize, "JT: Not set: this radio has no %s band.", is24 ? "2.4 GHz" : "sub-GHz");
+    return true;
+}
+
 bool NexusModule::attachReplyToJob(const ReplyContext &context, const char *text)
 {
     char *copy = strdup(text);
@@ -1902,13 +1940,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                 snprintf(replyMsg, sizeof(replyMsg), "JT: Preamble Length set to %d. Applying in 5s...", val);
 
                 // Trigger radio re-init
-                pendingLoRaApplyAt = Time::getMillis() + 5000;
-                pendingLoRaConfig = true;
-                meshtastic_Config &pc = scratchConfig();
-                pc.which_payload_variant = meshtastic_Config_lora_tag;
-                pc.payload_variant.lora = config.lora;
-                pendingConfig = pc;
-                setIntervalFromNow(50);
+                stageLoRaConfig();
             } else {
                 snprintf(replyMsg, sizeof(replyMsg), "JT: Invalid Preamble (6-1024)");
             }
@@ -1923,34 +1955,22 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         // a LoRaWAN syncword will make the node talk LoRaWAN, not Meshtastic).
         const char *p = skipToken(cmd);
         if (*p != '\0') {
-            if (strcasecmp(p, "RESET") == 0 || strcasecmp(p, "DEFAULT") == 0 || strcasecmp(p, "DEF") == 0) {
+            int32_t val = -1;
+            const bool isNumber = nexus::parseNumber(p, 0, 0xFF, val, 0);
+            if (val == 0 || strcasecmp(p, "RESET") == 0 || strcasecmp(p, "DEFAULT") == 0 || strcasecmp(p, "DEF") == 0) {
                 syncword_override = 0;
                 snprintf(replyMsg, sizeof(replyMsg), "JT: Sync Word reset to default 0x2B. Applying in 5s...");
 
-                pendingLoRaApplyAt = Time::getMillis() + 5000;
-                pendingLoRaConfig = true;
-                meshtastic_Config &pc = scratchConfig();
-                pc.which_payload_variant = meshtastic_Config_lora_tag;
-                pc.payload_variant.lora = config.lora;
-                pendingConfig = pc;
-                setIntervalFromNow(50);
+                stageLoRaConfig();
             } else {
                 // Parse hex (0x..) or decimal. SyncWord is a single byte 0x00-0xFF.
-                char *endptr = nullptr;
-                unsigned long val = strtoul(p, &endptr, 0);
-                if (endptr == p || val > 0xFF) {
+                if (!isNumber) {
                     snprintf(replyMsg, sizeof(replyMsg), "JT: Invalid SyncWord (0x00-0xFF, RESET)");
                 } else {
                     syncword_override = (uint8_t)val;
                     snprintf(replyMsg, sizeof(replyMsg), "JT: Sync Word set to 0x%02X. Applying in 5s...", syncword_override);
 
-                    pendingLoRaApplyAt = Time::getMillis() + 5000;
-                    pendingLoRaConfig = true;
-                    meshtastic_Config &pc = scratchConfig();
-                    pc.which_payload_variant = meshtastic_Config_lora_tag;
-                    pc.payload_variant.lora = config.lora;
-                    pendingConfig = pc;
-                    setIntervalFromNow(50);
+                    stageLoRaConfig();
                 }
             }
         } else {
@@ -6062,7 +6082,12 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                 char *tok = strtok(restBuf, " ");
                 while (tok) {
                     if (strncasecmp(tok, "PWR=", 4) == 0) {
-                        targetPwr = (int8_t)atoi(tok + 4);
+                        int32_t dBm = 0;
+                        if (!nexus::parseNumber(tok + 4, -9, 31, dBm)) {
+                            snprintf(replyMsg, sizeof(replyMsg), "JT SPLIT: Invalid %s (-9 to 31). Not set.", tok);
+                            return;
+                        }
+                        targetPwr = (int8_t)dBm;
                     } else if (strcasecmp(tok, "ECHO") == 0) {
                         flags |= NEXUS_SPLIT_FLAG_INDOOR_ECHO;
                     } else if (strcasecmp(tok, "MESHRELAY") == 0) {
@@ -6100,6 +6125,10 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                 return;
 #endif
             }
+
+            if (bandMissing(targetFreq, replyMsg, sizeof(replyMsg)) ||
+                (targetFreq < 1000.0f && bandwidthTooWide(config.lora.region, targetBw, replyMsg, sizeof(replyMsg))))
+                return;
 
             splitConfig.mode = newMode;
             splitConfig.flags = flags;
@@ -6495,15 +6524,22 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
     else if (strncasecmp(cmd, "SETPOWER ", 9) == 0 || strncasecmp(cmd, "SETTXPOWER ", 11) == 0 || strncasecmp(cmd, "SETPWR ", 7) == 0) {
         const char *p = (strncasecmp(cmd, "SETPOWER ", 9) == 0) ? cmd + 9 :
                         (strncasecmp(cmd, "SETTXPOWER ", 11) == 0) ? cmd + 11 : cmd + 7;
-        int8_t pwr = atoi(p);
-        if (pwr >= -9 && pwr <= 31) {
+        int32_t pwr = 0;
+        if (nexus::parseNumber(p, -9, 31, pwr)) {
             meshtastic_Config &c = scratchConfig();
             c.which_payload_variant = meshtastic_Config_lora_tag;
             c.payload_variant.lora = config.lora;
             c.payload_variant.lora.tx_power = pwr;
 
             if (adminModule) adminModule->handleSetConfig(c, false);
-            snprintf(replyMsg, sizeof(replyMsg), "JT: TX Power set to %d dBm.", pwr);
+            // The region, the radio and an amplifier's gain all cap it, and 0 asks for the maximum: say what the chip runs at
+            const int chip = RadioLibInterface::instance ? RadioLibInterface::instance->getPower() : pwr;
+            if (chip == pwr)
+                snprintf(replyMsg, sizeof(replyMsg), "JT: TX Power set to %d dBm.", (int)pwr);
+            else if (pwr == 0)
+                snprintf(replyMsg, sizeof(replyMsg), "JT: TX Power set to maximum (0): radio chip at %d dBm.", chip);
+            else
+                snprintf(replyMsg, sizeof(replyMsg), "JT: TX Power %d dBm saved; radio chip at %d dBm.", (int)pwr, chip);
         } else {
             snprintf(replyMsg, sizeof(replyMsg), "JT: Invalid Power (-9 to 31)");
         }
@@ -7814,16 +7850,16 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                     snprintf(replyMsg, sizeof(replyMsg), "JT: Cannot set Sub-GHz preset on this single-band radio.");
                 } else if (isMiniUnsupported) {
                     snprintf(replyMsg, sizeof(replyMsg), "JT: Mini presets (BW 31.25 kHz) are not supported on this radio.");
+                } else if (bandwidthTooWide(target.region, target.bw, replyMsg, sizeof(replyMsg))) {
+                    // replyMsg says why
                 } else {
-                    memset(&pendingConfig, 0, sizeof(pendingConfig));
-                    pendingConfig.which_payload_variant = meshtastic_Config_lora_tag;
-                    pendingConfig.payload_variant.lora = config.lora;
-                    pendingConfig.payload_variant.lora.region = target.region;
-                    pendingConfig.payload_variant.lora.use_preset = false;
-                    pendingConfig.payload_variant.lora.spread_factor = target.sf;
-                    pendingConfig.payload_variant.lora.bandwidth = target.bw;
-                    pendingConfig.payload_variant.lora.coding_rate = target.cr;
-                    pendingConfig.payload_variant.lora.override_frequency = target.freq;
+                    meshtastic_Config_LoRaConfig &lora = stageLoRaConfig();
+                    lora.region = target.region;
+                    lora.use_preset = false;
+                    lora.spread_factor = target.sf;
+                    lora.bandwidth = target.bw;
+                    lora.coding_rate = target.cr;
+                    lora.override_frequency = target.freq;
 
                     const char *rStr = (target.region == meshtastic_Config_LoRaConfig_RegionCode_LORA_24) ? "LORA_24" :
                                        (target.region == meshtastic_Config_LoRaConfig_RegionCode_EU_868) ? "EU_868" :
@@ -7832,8 +7868,6 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
 
                     snprintf(replyMsg, sizeof(replyMsg), "JT: Preset '%s' accepted (%s). SF:%u BW:%u CR:%u Freq:%.4fMHz. Applying LIVE in 5s.",
                              p, rStr, target.sf, target.bw, target.cr, target.freq);
-                    pendingLoRaConfig = true;
-                    pendingLoRaApplyAt = Time::getMillis() + 5000;
                 }
             }
         }
@@ -7866,20 +7900,21 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             bwOk = (bw == 31 || bw == 62 || bw == 125 || bw == 250 || bw == 500);
         }
 
-        if (sfOk && crOk && bwOk && freqOk) {
-            memset(&pendingConfig, 0, sizeof(pendingConfig));
-            pendingConfig.which_payload_variant = meshtastic_Config_lora_tag;
-            pendingConfig.payload_variant.lora = config.lora;
-
-            pendingConfig.payload_variant.lora.use_preset = false;
-            pendingConfig.payload_variant.lora.spread_factor = sf;
-            pendingConfig.payload_variant.lora.bandwidth = bw;
-            pendingConfig.payload_variant.lora.coding_rate = cr;
-            pendingConfig.payload_variant.lora.override_frequency = freq;
+        if (sfOk && crOk && bwOk && freqOk && bandMissing(freq, replyMsg, sizeof(replyMsg))) {
+            // replyMsg says why
+        } else if (sfOk && crOk && bwOk && freqOk &&
+                   bandwidthTooWide((pendingLoRaConfig ? pendingConfig.payload_variant.lora : config.lora).region, bw, replyMsg,
+                                    sizeof(replyMsg))) {
+            // replyMsg says why
+        } else if (sfOk && crOk && bwOk && freqOk) {
+            meshtastic_Config_LoRaConfig &lora = stageLoRaConfig();
+            lora.use_preset = false;
+            lora.spread_factor = sf;
+            lora.bandwidth = bw;
+            lora.coding_rate = cr;
+            lora.override_frequency = freq;
 
             snprintf(replyMsg, sizeof(replyMsg), "JT: LoRa accepted. SF:%u BW:%u CR:%u Freq:%.4fMHz. Applying LIVE in 5s.", sf, bw, cr, freq);
-            pendingLoRaConfig = true;
-            pendingLoRaApplyAt = Time::getMillis() + 5000;
         } else {
             if (freq >= 2400.0f && freq <= 2500.0f) {
                 snprintf(replyMsg, sizeof(replyMsg), "JT: Invalid 2.4GHz params (SF:5-12, CR:5-8, BW:200|400|800|1600, Freq:2400-2500)");
@@ -7906,13 +7941,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                 snprintf(replyMsg, sizeof(replyMsg), "JT: Alt modem already off (LoRa).");
             } else {
                 altModem = NexusAltModem{0, 0.0f, 0.0f, 0.0f, 0};
-                pendingLoRaConfig = true;
-                pendingLoRaApplyAt = Time::getMillis() + 5000;
-                meshtastic_Config &pc = scratchConfig();
-                pc.which_payload_variant = meshtastic_Config_lora_tag;
-                pc.payload_variant.lora = config.lora;
-                pendingConfig = pc;
-                setIntervalFromNow(50);
+                stageLoRaConfig();
                 snprintf(replyMsg, sizeof(replyMsg), "JT: Alt modem disabled (back to LoRa). Applying in 5s...");
             }
         } else if (*sub == '\0') {
@@ -8043,13 +8072,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                     altModem.freqDevKHz = dev;
                     altModem.rxBwKHz = rbw;
                     altModem.preambleBits = (uint16_t)pre;
-                    pendingLoRaConfig = true;
-                    pendingLoRaApplyAt = Time::getMillis() + 5000;
-                    meshtastic_Config &pc = scratchConfig();
-                    pc.which_payload_variant = meshtastic_Config_lora_tag;
-                    pc.payload_variant.lora = config.lora;
-                    pendingConfig = pc;
-                    setIntervalFromNow(50);
+                    stageLoRaConfig();
                     snprintf(replyMsg, sizeof(replyMsg),
                              "JT: FSK accepted. BR:%.1fk DEV:%.1fk BW:%.1fk PRE:%d. Applying LIVE in 5s.",
                              br, dev, rbw, pre);
@@ -11437,7 +11460,9 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             bool freqOk = (targetFreq >= 100.0f && targetFreq <= 2500.0f);
             bool bwOk = (targetBw == 31 || targetBw == 62 || targetBw == 125 || targetBw == 250 || targetBw == 500);
 
-            if (freqOk && bwOk) {
+            if (freqOk && bwOk && bandMissing(targetFreq, replyMsg, sizeof(replyMsg))) {
+                // replyMsg says why
+            } else if (freqOk && bwOk) {
                 // 1. Backup current config
                 freqscan_backup = config.lora;
 
@@ -11450,6 +11475,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
 
                 // 3. Apply RAM-only shift
                 config.lora.override_frequency = targetFreq;
+                config.lora.use_preset = false; // a preset's own bandwidth would win over targetBw
                 config.lora.bandwidth = targetBw;
                 config.lora.spread_factor = 7;
                 config.lora.tx_enabled = false;

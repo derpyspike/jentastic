@@ -201,7 +201,8 @@ class RadioLibInterface : public RadioInterface, protected concurrency::Notified
      * runs before initLoRa() per main.cpp ordering, so the override is in place before
      * rIf->init() reads syncWord for the first time.
      */
-    uint8_t syncWord = 0x2b;
+    static constexpr uint8_t kDefaultSyncWord = 0x2b;
+    uint8_t syncWord = kDefaultSyncWord;
 
     /** JenCore's sync word (RADIOLIB_SX126X_SYNC_WORD_PRIVATE), used to transmit relayed JenCore frames. */
     const uint8_t jencoreSyncWord = 0x12;

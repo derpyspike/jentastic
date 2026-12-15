@@ -1355,6 +1355,7 @@ private:
     bool pendingLivePower = false;
     int8_t pendingPowerVal = 0;
     bool pendingLoRaConfig = false;
+    meshtastic_Config_LoRaConfig &stageLoRaConfig(); // what runOnce() applies 5 s from now, for the caller to edit
     meshtastic_Config pendingConfig;
 
     // Multi-part paging system
