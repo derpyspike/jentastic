@@ -554,6 +554,13 @@ meshtastic_Config_LoRaConfig &NexusModule::stageLoRaConfig()
     return pendingConfig.payload_variant.lora;
 }
 
+// Copy the owner into our own node entry, which SENDMYNODE and the phone read, and save both.
+static bool saveOwner()
+{
+    nodeDB->updateUser(nodeDB->getNodeNum(), owner);
+    return nodeDB->saveToDisk(SEGMENT_DEVICESTATE | SEGMENT_NODEDATABASE) && !freeze_device;
+}
+
 // AdminModule replaces a bandwidth the region can't hold with the region's default, so refuse it here and say so.
 static bool bandwidthTooWide(meshtastic_Config_LoRaConfig_RegionCode code, uint16_t bwCode, char *reply, size_t replySize)
 {
@@ -4407,6 +4414,10 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         bool valid = true;
         bool setBase = false;
         bool setModule = false;
+        int32_t num = 0;
+        bool on = false;
+        const bool isNumber = nexus::parseNumber(valStr, 0, INT32_MAX, num);
+        const bool isOnOff = nexus::parseOnOff(valStr, on);
 
         meshtastic_Config &pc = scratchConfig();
         meshtastic_ModuleConfig &mc = scratchModuleConfig();
@@ -4414,49 +4425,58 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         if (strncasecmp(p, "NI", 2) == 0) {
             pc.which_payload_variant = meshtastic_Config_device_tag;
             pc.payload_variant.device = config.device;
-            pc.payload_variant.device.node_info_broadcast_secs = atoi(valStr);
+            pc.payload_variant.device.node_info_broadcast_secs = (uint32_t)num;
+            valid = isNumber;
             setBase = true;
         }
         else if (strncasecmp(p, "TEL_D", 5) == 0) {
             mc.which_payload_variant = meshtastic_ModuleConfig_telemetry_tag;
             mc.payload_variant.telemetry = moduleConfig.telemetry;
-            mc.payload_variant.telemetry.device_update_interval = atoi(valStr);
+            mc.payload_variant.telemetry.device_update_interval = (uint32_t)num;
+            valid = isNumber;
             setModule = true;
         }
         else if (strncasecmp(p, "TEL_E", 5) == 0) {
             mc.which_payload_variant = meshtastic_ModuleConfig_telemetry_tag;
             mc.payload_variant.telemetry = moduleConfig.telemetry;
-            mc.payload_variant.telemetry.environment_update_interval = atoi(valStr);
+            mc.payload_variant.telemetry.environment_update_interval = (uint32_t)num;
+            valid = isNumber;
             setModule = true;
         }
         else if (strncasecmp(p, "TEL_P", 5) == 0) {
             mc.which_payload_variant = meshtastic_ModuleConfig_telemetry_tag;
             mc.payload_variant.telemetry = moduleConfig.telemetry;
-            mc.payload_variant.telemetry.power_update_interval = atoi(valStr);
+            mc.payload_variant.telemetry.power_update_interval = (uint32_t)num;
+            valid = isNumber;
             setModule = true;
         }
         else if (strncasecmp(p, "POS", 3) == 0) {
             pc.which_payload_variant = meshtastic_Config_position_tag;
             pc.payload_variant.position = config.position;
-            pc.payload_variant.position.position_broadcast_secs = atoi(valStr);
+            pc.payload_variant.position.position_broadcast_secs = (uint32_t)num;
+            valid = isNumber;
             setBase = true;
         }
         else if (strncasecmp(p, "SMART", 5) == 0) {
             pc.which_payload_variant = meshtastic_Config_position_tag;
             pc.payload_variant.position = config.position;
-            pc.payload_variant.position.position_broadcast_smart_enabled = (strcasecmp(valStr, "ON") == 0);
+            pc.payload_variant.position.position_broadcast_smart_enabled = on;
+            valid = isOnOff;
             setBase = true;
         }
         else if (strncasecmp(p, "FIXED", 5) == 0) {
             pc.which_payload_variant = meshtastic_Config_position_tag;
             pc.payload_variant.position = config.position;
-            pc.payload_variant.position.fixed_position = (strcasecmp(valStr, "ON") == 0);
+            pc.payload_variant.position.fixed_position = on;
+            valid = isOnOff;
             setBase = true;
         }
         else if (strncasecmp(p, "GPS", 3) == 0) {
             pc.which_payload_variant = meshtastic_Config_position_tag;
             pc.payload_variant.position = config.position;
-            pc.payload_variant.position.gps_enabled = (strcasecmp(valStr, "ON") == 0);
+            pc.payload_variant.position.gps_mode = on ? meshtastic_Config_PositionConfig_GpsMode_ENABLED
+                                                      : meshtastic_Config_PositionConfig_GpsMode_DISABLED;
+            valid = isOnOff;
             setBase = true;
         }
         else if (strncasecmp(p, "LOC", 3) == 0) {
@@ -4480,11 +4500,13 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         if (valid) {
             if (setBase && adminModule) adminModule->handleSetConfig(pc, false);
             if (setModule && adminModule) adminModule->handleSetModuleConfig(mc);
-            if (replyMsg[0] == '\0') {
+            if (pc.which_payload_variant == meshtastic_Config_device_tag && config.device.node_info_broadcast_secs != (uint32_t)num)
+                snprintf(replyMsg, sizeof(replyMsg), "JT: NI set to %us, the minimum.",
+                         (unsigned)config.device.node_info_broadcast_secs);
+            else if (replyMsg[0] == '\0')
                 snprintf(replyMsg, sizeof(replyMsg), "JT: Config updated.");
-            }
         } else {
-            snprintf(replyMsg, sizeof(replyMsg), "JT SETCONFIG: NI|TEL_D|TEL_E|TEL_P|POS|SMART|FIXED|GPS <val> | LOC lat,lon");
+            snprintf(replyMsg, sizeof(replyMsg), "JT SETCONFIG: NI|TEL_D|TEL_E|TEL_P|POS <secs> | SMART|FIXED|GPS ON|OFF | LOC lat,lon");
         }
     }
     else if (strncasecmp(cmd, "SHARE ", 6) == 0) {
@@ -4863,6 +4885,8 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             snprintf(replyMsg, sizeof(replyMsg), "JT: Invalid channel");
         } else if (!p || *p == '\0') {
             snprintf(replyMsg, sizeof(replyMsg), "JT: Missing new channel name");
+        } else if (strlen(p) >= sizeof(meshtastic_ChannelSettings::name)) {
+            snprintf(replyMsg, sizeof(replyMsg), "JT: Name too long (max %u)", (unsigned)sizeof(meshtastic_ChannelSettings::name) - 1);
         } else {
             meshtastic_Channel ch = channels.getByIndex(idx);
 
@@ -4930,7 +4954,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             } else {
                 size_t dlen = 0;
                 unsigned char buffer[32];
-                if (nexus_base64_decode(buffer, sizeof(buffer), &dlen, next) == 0) {
+                if (nexus_base64_decode(buffer, sizeof(buffer), &dlen, next) == 0 && nexus::isChannelKeyLength(dlen)) {
                     memcpy(ch.settings.psk.bytes, buffer, dlen);
                     ch.settings.psk.size = dlen;
                     ch.index = idx;
@@ -4940,7 +4964,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                     if (service) service->configChanged.notifyObservers(nullptr);
                     snprintf(replyMsg, sizeof(replyMsg), "JT: Ch %d PSK updated (%d bytes)", idx, (int)dlen);
                 } else {
-                    snprintf(replyMsg, sizeof(replyMsg), "JT: Invalid Base64 PSK");
+                    snprintf(replyMsg, sizeof(replyMsg), "JT: Invalid Base64 PSK (1, 16 or 32 bytes). Key unchanged.");
                 }
             }
         }
@@ -4950,14 +4974,21 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         const char *p = cmd + 6;
         while (*p == ' ') p++;
 
-        char name[16];
-        int i = 0;
-        while (*p && *p != ' ' && i < 15) name[i++] = *p++;
-        name[i] = '\0';
-        while (*p == ' ') p++;
+        char name[sizeof(meshtastic_ChannelSettings::name)];
+        const size_t nameLen = strcspn(p, " ");
+        snprintf(name, sizeof(name), "%.*s", (int)nameLen, p);
+        p = skipToken(p);
 
-        if (strlen(name) == 0) {
+        size_t dlen = 1;
+        unsigned char key[32] = {1}; // no key given: the default PSK, alias 1
+        const bool keyOk = *p == '\0' || (nexus_base64_decode(key, sizeof(key), &dlen, p) == 0 && nexus::isChannelKeyLength(dlen));
+
+        if (nameLen == 0) {
             snprintf(replyMsg, sizeof(replyMsg), "JT: Missing channel name");
+        } else if (nameLen >= sizeof(name)) {
+            snprintf(replyMsg, sizeof(replyMsg), "JT: Not added: name too long (max %u)", (unsigned)sizeof(name) - 1);
+        } else if (!keyOk) {
+            snprintf(replyMsg, sizeof(replyMsg), "JT: Not added: invalid Base64 PSK (1, 16 or 32 bytes)");
         } else {
             int freeIdx = -1;
             for (int j = 0; j < (int)MAX_NUM_CHANNELS; j++) {
@@ -4974,20 +5005,9 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                 ch.index = freeIdx;
                 ch.role = meshtastic_Channel_Role_SECONDARY;
                 ch.has_settings = true;
-                strncpy(ch.settings.name, name, sizeof(ch.settings.name));
-
-                if (*p != '\0') {
-                    size_t dlen = 0;
-                    unsigned char buffer[32];
-                    if (nexus_base64_decode(buffer, sizeof(buffer), &dlen, p) == 0) {
-                        memcpy(ch.settings.psk.bytes, buffer, dlen);
-                        ch.settings.psk.size = dlen;
-                    }
-                } else {
-                    // Default to alias 1 (Default PSK)
-                    ch.settings.psk.bytes[0] = 1;
-                    ch.settings.psk.size = 1;
-                }
+                strcpy(ch.settings.name, name);
+                memcpy(ch.settings.psk.bytes, key, dlen);
+                ch.settings.psk.size = dlen;
 
                 channels.setChannel(ch);
                 channels.onConfigChanged();
@@ -5617,9 +5637,15 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         else if (strcasecmp(roleArg, "LOST") == 0 || strcasecmp(roleArg, "LOST_AND_FOUND") == 0) role = meshtastic_Config_DeviceConfig_Role_LOST_AND_FOUND;
         else if (strcasecmp(roleArg, "TAK") == 0) role = meshtastic_Config_DeviceConfig_Role_TAK;
         else if (strcasecmp(roleArg, "TAK_TRACKER") == 0) role = meshtastic_Config_DeviceConfig_Role_TAK_TRACKER;
-        else if (isdigit(roleArg[0])) role = atoi(roleArg);
+        else {
+            int32_t number = -1;
+            if (nexus::parseNumber(roleArg, 0, _meshtastic_Config_DeviceConfig_Role_MAX, number)) role = number;
+        }
 
-        if (role >= 0 && role <= 13) {
+        if (role == meshtastic_Config_DeviceConfig_Role_ROUTER_CLIENT || role == meshtastic_Config_DeviceConfig_Role_REPEATER) {
+            // AdminModule turns these two into CLIENT
+            snprintf(replyMsg, sizeof(replyMsg), "JT: Role not set: %s is retired, use ROUTER or CLIENT.", getRoleName(role));
+        } else if (role >= 0) {
             if (isRam) {
                 config.device.role = (meshtastic_Config_DeviceConfig_Role)role;
                 owner.role = (meshtastic_Config_DeviceConfig_Role)role;
@@ -7572,9 +7598,18 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             else if (strcasecmp(p, "KNOWN") == 0 || strcasecmp(p, "KNOWN_ONLY") == 0) mode = meshtastic_Config_DeviceConfig_RebroadcastMode_KNOWN_ONLY;
             else if (strcasecmp(p, "NONE") == 0) mode = meshtastic_Config_DeviceConfig_RebroadcastMode_NONE;
             else if (strcasecmp(p, "CORE") == 0 || strcasecmp(p, "CORE_ONLY") == 0) mode = meshtastic_Config_DeviceConfig_RebroadcastMode_CORE_PORTNUMS_ONLY;
-            else if (isdigit(p[0])) mode = atoi(p);
+            else {
+                int32_t number = -1;
+                if (nexus::parseNumber(p, 0, 5, number)) mode = number;
+            }
 
-            if (mode >= 0 && mode <= 5) {
+            if (mode == meshtastic_Config_DeviceConfig_RebroadcastMode_NONE &&
+                IS_ONE_OF(config.device.role, meshtastic_Config_DeviceConfig_Role_ROUTER,
+                          meshtastic_Config_DeviceConfig_Role_ROUTER_LATE)) {
+                // AdminModule forces ALL here
+                snprintf(replyMsg, sizeof(replyMsg), "JT: Not set: a router can't use NONE. Mode is still %s.",
+                         getRebroadcastModeName(config.device.rebroadcast_mode));
+            } else if (mode >= 0 && mode <= 5) {
                 meshtastic_Config &c = scratchConfig();
                 c.which_payload_variant = meshtastic_Config_device_tag;
                 c.payload_variant.device = config.device;
@@ -10162,8 +10197,8 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         LOG_INFO("Nexus: Name change to '%s'", newName);
         memset(owner.long_name, 0, sizeof(owner.long_name));
         strncpy(owner.long_name, newName, sizeof(owner.long_name) - 1);
-        nodeDB->pickNewNodeNum();
-        snprintf(replyMsg, sizeof(replyMsg), "JT: Name set. New NodeNum assigned.");
+        clampLongName(owner.long_name);
+        snprintf(replyMsg, sizeof(replyMsg), "JT: Name set to '%s'%s.", owner.long_name, saveOwner() ? "" : " (not saved)");
     }
     else if (strncasecmp(cmd, "OWNER ", 6) == 0) {
         // Syntax: /nexus OWNER <short> <long>
@@ -10188,9 +10223,10 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
 
             memset(owner.long_name, 0, sizeof(owner.long_name));
             strncpy(owner.long_name, longName, sizeof(owner.long_name) - 1);
-
-            nodeDB->pickNewNodeNum();
-            snprintf(replyMsg, sizeof(replyMsg), "JT: Owner updated to %s / %s. New NodeNum assigned.", shortName, longName);
+            clampLongName(owner.long_name);
+            const bool saved = saveOwner();
+            snprintf(replyMsg, sizeof(replyMsg), "JT: Owner updated to %s / %s%s.", owner.short_name, owner.long_name,
+                     saved ? "" : " (not saved)");
         } else {
             snprintf(replyMsg, sizeof(replyMsg), "JT: Usage - OWNER <short> <long>");
         }
