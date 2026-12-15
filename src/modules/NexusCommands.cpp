@@ -4293,9 +4293,8 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         if (*p == '\0') {
             snprintf(replyMsg, sizeof(replyMsg), "JT INA Legacy Math: %s", ina_legacy_math ? "ON" : "OFF");
         } else {
-            bool enable = (strcasecmp(p, "ON") == 0 || strcasecmp(p, "1") == 0);
-            ina_legacy_math = enable;
-            snprintf(replyMsg, sizeof(replyMsg), "JT: INA Legacy Math set to %s.", enable ? "ON" : "OFF");
+            // The sensor code that read this flag went with firmware 2.7.23
+            snprintf(replyMsg, sizeof(replyMsg), "JT: INA Legacy Math has no effect on this version.");
         }
     }
     else if (strncasecmp(cmd, "DU ", 3) == 0 || strncasecmp(cmd, "DECODEURL ", 10) == 0 ||
@@ -4840,17 +4839,36 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             pc.which_payload_variant = meshtastic_Config_power_tag;
             pc.payload_variant.power = config.power;
             bool valid = true;
+#ifdef ARCH_NRF52
+            // PowerFSM only builds the light-sleep states these three time on ESP32
+            if (strncasecmp(p, "LS ", 3) == 0 || strncasecmp(p, "MIN_WAKE ", 9) == 0 || strncasecmp(p, "BT_WAIT ", 8) == 0) {
+                snprintf(replyMsg, sizeof(replyMsg), "JT PMGT: %.*s only acts on ESP32. Not set.", (int)strcspn(p, " "), p);
+                return;
+            }
+#endif
 
-            if (strncasecmp(p, "SAVING ", 7) == 0) pc.payload_variant.power.is_power_saving = (strcasecmp(p + 7, "ON") == 0);
-            else if (strncasecmp(p, "SHUTDOWN ", 9) == 0) pc.payload_variant.power.on_battery_shutdown_after_secs = atoi(p + 9);
-            else if (strncasecmp(p, "BT_WAIT ", 8) == 0) pc.payload_variant.power.wait_bluetooth_secs = atoi(p + 8);
-            else if (strncasecmp(p, "SDS ", 4) == 0) pc.payload_variant.power.sds_secs = atoi(p + 4);
-            else if (strncasecmp(p, "LS ", 3) == 0) pc.payload_variant.power.ls_secs = atoi(p + 3);
-            else if (strncasecmp(p, "MIN_WAKE ", 9) == 0) pc.payload_variant.power.min_wake_secs = atoi(p + 9);
-            else if (strncasecmp(p, "ADC ", 4) == 0) pc.payload_variant.power.adc_multiplier_override = atof(p + 4);
+            const char *valStr = skipToken(p);
+            int32_t num = 0;
+            bool on = false;
+            char *end = nullptr;
+            const float ratio = strtof(valStr, &end);
+            const bool isRatio = end != valStr && *end == '\0' && ratio >= 0;
+            const bool valueOk = strncasecmp(p, "SAVING ", 7) == 0 ? nexus::parseOnOff(valStr, on)
+                                 : strncasecmp(p, "ADC ", 4) == 0  ? isRatio
+                                                                   : nexus::parseNumber(valStr, 0, INT32_MAX, num);
+
+            if (strncasecmp(p, "SAVING ", 7) == 0) pc.payload_variant.power.is_power_saving = on;
+            else if (strncasecmp(p, "SHUTDOWN ", 9) == 0) pc.payload_variant.power.on_battery_shutdown_after_secs = (uint32_t)num;
+            else if (strncasecmp(p, "BT_WAIT ", 8) == 0) pc.payload_variant.power.wait_bluetooth_secs = (uint32_t)num;
+            else if (strncasecmp(p, "SDS ", 4) == 0) pc.payload_variant.power.sds_secs = (uint32_t)num;
+            else if (strncasecmp(p, "LS ", 3) == 0) pc.payload_variant.power.ls_secs = (uint32_t)num;
+            else if (strncasecmp(p, "MIN_WAKE ", 9) == 0) pc.payload_variant.power.min_wake_secs = (uint32_t)num;
+            else if (strncasecmp(p, "ADC ", 4) == 0) pc.payload_variant.power.adc_multiplier_override = ratio;
             else valid = false;
 
-            if (valid && adminModule) {
+            if (valid && !valueOk) {
+                snprintf(replyMsg, sizeof(replyMsg), "JT PMGT: Invalid value '%.20s'. Not set.", valStr);
+            } else if (valid && adminModule) {
                 adminModule->handleSetConfig(pc, false);
                 snprintf(replyMsg, sizeof(replyMsg), "JT: Power Config Updated.");
             } else {
@@ -4876,6 +4894,9 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             snprintf(replyMsg, sizeof(replyMsg), "JT WIFI: N/A (Hardware)");
 #endif
         } else {
+#if !HAS_WIFI || MESHTASTIC_EXCLUDE_WIFI
+            snprintf(replyMsg, sizeof(replyMsg), "JT WIFI: N/A (Hardware)");
+#else
             meshtastic_Config &nc = scratchConfig();
             nc.which_payload_variant = meshtastic_Config_network_tag;
             nc.payload_variant.network = config.network;
@@ -4893,6 +4914,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             } else {
                 snprintf(replyMsg, sizeof(replyMsg), "JT WIFI: Usage ON|OFF|SSID|PSK|STATUS");
             }
+#endif
         }
     }
     else if (strcasecmp(cmd, "WIFI") == 0) {
@@ -5919,9 +5941,10 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         const char *chName = (ch == 1) ? "CH2" : (ch == 2) ? "CH3" : "BAT";
 
         snprintf(replyMsg, sizeof(replyMsg),
-                 "JT VOLT: [%d] %u.%02uV %s %s [%s]%s%.16s configured (RAM). Run /nexus SAVE to persist.",
+                 "JT VOLT: [%d] %u.%02uV %s %s [%s]%s%.16s configured (RAM). Run /nexus SAVE to persist.%s",
                  slot, targetMv / 1000, (targetMv % 1000) / 10, dirName, actName, chName,
-                 rule.command[0] ? " : " : "", rule.command);
+                 rule.command[0] ? " : " : "", rule.command,
+                 proposal.currentMv ? "" : " No reading on this channel now: it can't fire.");
     }
     else if (strcasecmp(cmd, "SPLIT") == 0 || strncasecmp(cmd, "SPLIT ", 6) == 0) {
         const char *p = skipToken(cmd);
@@ -9102,6 +9125,8 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         memset(nexus_port_bytes, 0, sizeof(nexus_port_bytes));
 #endif
         memset(nexus_transport_stats, 0, sizeof(nexus_transport_stats));
+        rx_no_sig_count = rx_sig_invalid_count = rx_sig_valid_count = 0; // VERIFYSTATS
+        rx_no_sig_bytes = rx_sig_invalid_bytes = rx_sig_valid_bytes = 0;
         if (RadioLibInterface::instance) {
             memset(RadioLibInterface::instance->chipStateCount, 0, sizeof(RadioLibInterface::instance->chipStateCount));
             RadioLibInterface::instance->chipStateTotal = 0;
@@ -11659,6 +11684,14 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             mc.which_payload_variant = meshtastic_ModuleConfig_traffic_management_tag;
             mc.payload_variant.traffic_management = moduleConfig.traffic_management;
             bool valid = true;
+            int32_t num = 0;
+            const bool isNumber = nexus::parseNumber(skipToken(p), 0, INT32_MAX, num);
+#if !MESHTASTIC_ENABLE_NODEINFO_DIRECT_RESPONSE
+            if (strncasecmp(p, "CACHE_HOPS ", 11) == 0) {
+                snprintf(replyMsg, sizeof(replyMsg), "JT TM: CACHE_HOPS is not supported on this build. Not set.");
+                return;
+            }
+#endif
 
             // Nexus port: upstream 2.8.0 dropped most Nexus-specific TM fields (enabled,
 // position_dedup_enabled, position_precision_bits, rate_limit_enabled, drop_unknown_enabled,
@@ -11668,14 +11701,16 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
 // DEDUP_INT (position_min_interval_secs), CACHE_HOPS (nodeinfo_direct_response_max_hops),
 // RATELIMIT_WIN (rate_limit_window_secs), RATELIMIT_MAX (rate_limit_max_packets),
 // UNKNOWN_TH (unknown_packet_threshold).
-if (strncasecmp(p, "DEDUP_INT ", 10) == 0) mc.payload_variant.traffic_management.position_min_interval_secs = atoi(p + 10);
-            else if (strncasecmp(p, "CACHE_HOPS ", 11) == 0) mc.payload_variant.traffic_management.nodeinfo_direct_response_max_hops = atoi(p + 11);
-            else if (strncasecmp(p, "RATELIMIT_WIN ", 14) == 0) mc.payload_variant.traffic_management.rate_limit_window_secs = atoi(p + 14);
-            else if (strncasecmp(p, "RATELIMIT_MAX ", 14) == 0) mc.payload_variant.traffic_management.rate_limit_max_packets = atoi(p + 14);
-            else if (strncasecmp(p, "UNKNOWN_TH ", 11) == 0) mc.payload_variant.traffic_management.unknown_packet_threshold = atoi(p + 11);
+if (strncasecmp(p, "DEDUP_INT ", 10) == 0) mc.payload_variant.traffic_management.position_min_interval_secs = (uint32_t)num;
+            else if (strncasecmp(p, "CACHE_HOPS ", 11) == 0) mc.payload_variant.traffic_management.nodeinfo_direct_response_max_hops = (uint32_t)num;
+            else if (strncasecmp(p, "RATELIMIT_WIN ", 14) == 0) mc.payload_variant.traffic_management.rate_limit_window_secs = (uint32_t)num;
+            else if (strncasecmp(p, "RATELIMIT_MAX ", 14) == 0) mc.payload_variant.traffic_management.rate_limit_max_packets = (uint32_t)num;
+            else if (strncasecmp(p, "UNKNOWN_TH ", 11) == 0) mc.payload_variant.traffic_management.unknown_packet_threshold = (uint32_t)num;
             else valid = false;
 
-            if (valid && adminModule) {
+            if (valid && !isNumber) {
+                snprintf(replyMsg, sizeof(replyMsg), "JT TM: Invalid value '%.20s'. Not set.", skipToken(p));
+            } else if (valid && adminModule) {
                 adminModule->handleSetModuleConfig(mc);
                 snprintf(replyMsg, sizeof(replyMsg), "JT: TM Config Updated.");
             } else {
