@@ -6022,11 +6022,10 @@ bool NexusModule::loadVault()
             nexus_groups[i][8] = '\0';
         }
 
-        // Masking: hop_mask range is [0..7], start must be <= limit.
+        // Masking: both in [0..7]. Limit is normally at or below start, so a limit below start is not corruption.
         hop_mask_active = (v->hop_mask_active != 0);
         hop_mask_start  = (v->hop_mask_start <= 7) ? v->hop_mask_start : 0;
-        hop_mask_limit  = (v->hop_mask_limit <= 7 && v->hop_mask_limit >= v->hop_mask_start)
-                              ? v->hop_mask_limit : 7;
+        hop_mask_limit  = (v->hop_mask_limit <= 7) ? v->hop_mask_limit : 7;
         // Role enum max is CLIENT_BASE (12). -1 = disabled, anything else invalid → CLIENT (0).
         if (v->M_S == -1 || (v->M_S >= 0 && v->M_S <= 12)) {
             M_S = v->M_S;
@@ -6250,14 +6249,14 @@ bool NexusModule::loadVault()
             uint8_t s = v->per_ch_hopmask[i].start;
             uint8_t l = v->per_ch_hopmask[i].limit;
             nexus_per_ch_hopmask[i].start = (s <= 7) ? s : 0;
-            nexus_per_ch_hopmask[i].limit = (l <= 7 && l >= s) ? l : 7;
+            nexus_per_ch_hopmask[i].limit = (l <= 7) ? l : 7;
         }
         for (int i = 0; i < 5; i++) {
             nexus_per_port_hopmask[i].active = (v->per_port_hopmask[i].active != 0);
             uint8_t s = v->per_port_hopmask[i].start;
             uint8_t l = v->per_port_hopmask[i].limit;
             nexus_per_port_hopmask[i].start = (s <= 7) ? s : 0;
-            nexus_per_port_hopmask[i].limit = (l <= 7 && l >= s) ? l : 7;
+            nexus_per_port_hopmask[i].limit = (l <= 7) ? l : 7;
         }
 
         t_m = (v->t_m <= 2) ? v->t_m : 0;
