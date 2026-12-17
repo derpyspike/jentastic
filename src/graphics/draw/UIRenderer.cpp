@@ -1815,9 +1815,10 @@ void UIRenderer::drawIconScreen(const char *upperMsg, OLEDDisplay *display, OLED
 void UIRenderer::drawBootIconScreen(const char *upperMsg, OLEDDisplay *display, OLEDDisplayUiState *state, int16_t x, int16_t y)
 {
 #if GRAPHICS_TFT_COLORING_ENABLED
-    // Meshtastic brand green background with black foreground text/icon on TFT startup screen.
-    static constexpr uint16_t kMeshtasticGreen = TFTPalette::rgb565(103, 234, 145);
-    setAndRegisterTFTColorRole(TFTColorRole::BootSplash, TFTPalette::Black, kMeshtasticGreen, x, y, SCREEN_WIDTH, SCREEN_HEIGHT);
+    // Jentastic-Nexus logo colours: indigo text and icon on lavender.
+    static constexpr uint16_t kNexusLavender = TFTPalette::rgb565(220, 196, 252);
+    static constexpr uint16_t kNexusIndigo = TFTPalette::rgb565(40, 24, 100);
+    setAndRegisterTFTColorRole(TFTColorRole::BootSplash, kNexusIndigo, kNexusLavender, x, y, SCREEN_WIDTH, SCREEN_HEIGHT);
     gBootSplashBoldPass = true;
 #endif
     drawIconScreen(upperMsg, display, state, x, y);

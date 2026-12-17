@@ -9,6 +9,11 @@
 //     when ROUTE is on; the real public-key prefix is always claimed.
 //   - parseTraceSummary() reads tag/auth/flags, requested vs completed hops and
 //     the endpoint condition from a TRACE payload.
+//   - the JENCORE ADVTAG FEAT2 firmware tag: 'J' in the low byte and ZephCore's
+//     (patch << 3) | min(release, 7) layout fed with Nexus's upstream patch and
+//     release (2.8.302 -> 0x1A4A); on by default and for vaults from before the
+//     tag, because the stored bit means "off"; placed between the flags byte and
+//     the name in the advert app data, taking two bytes from the name.
 //
 // The regression guarded: using the node path hash size as the TRACE flags
 // exponent produced a 4-byte trace for PATHSIZE 3 while writing 3-byte hashes,
@@ -199,6 +204,68 @@ static void test_policy_sanitize(void)
     TEST_ASSERT_EQUAL_HEX8(0, p.name[NAME_LEN - 1]);
 }
 
+static void test_advert_tag_values(void)
+{
+    // 2.8.302: upstream patch 3, release 2 -> 0x1A, on air 4A 1A.
+    TEST_ASSERT_EQUAL_HEX16(0x1A4A, advertTag(302));
+    TEST_ASSERT_EQUAL_HEX16(0x0D4A, advertTag(105));
+    TEST_ASSERT_EQUAL_HEX16(0xD14A, advertTag(2601));
+    // Release saturates at 7 like ZephCore's patch; the patch saturates at 31.
+    TEST_ASSERT_EQUAL_HEX16(0x1F4A, advertTag(309));
+    TEST_ASSERT_EQUAL_HEX16(0x1F4A, advertTag(307));
+    TEST_ASSERT_EQUAL_HEX16(0xF94A, advertTag(3301));
+    TEST_ASSERT_EQUAL_UINT16(302, versionBuild("2.8.302"));
+    TEST_ASSERT_EQUAL_UINT16(2601, versionBuild("2.7.2601"));
+    TEST_ASSERT_EQUAL_UINT16(0, versionBuild("unset"));
+}
+
+static void test_advert_tag_on_by_default(void)
+{
+    Policy fresh;
+    TEST_ASSERT_EQUAL_HEX16(0x1A4A, advertFeat2(fresh, advertTag(302)));
+
+    // A vault saved before the tag existed has no bit 9; one saved with ADVTAG OFF keeps it through sanitize().
+    Policy off;
+    set(off, FEATURE_ADVERT_TAG_OFF, true);
+    sanitize(off);
+    TEST_ASSERT_EQUAL_HEX16(0, advertFeat2(off, advertTag(302)));
+    set(off, FEATURE_ADVERT_TAG_OFF, false);
+    TEST_ASSERT_EQUAL_HEX16(0x1A4A, advertFeat2(off, advertTag(302)));
+}
+
+static void test_advert_data_layout(void)
+{
+    uint8_t out[ADVERT_DATA_MAX + 8];
+    memset(out, 0xEE, sizeof(out));
+    const char *longName = "0123456789012345678901234567890123456789";
+
+    size_t len = encodeAdvertData(2, 0x1A4A, "Jen", out);
+    TEST_ASSERT_EQUAL_UINT32(6, len);
+    TEST_ASSERT_EQUAL_HEX8(2 | ADV_FEAT2_FLAG | ADV_NAME_FLAG, out[0]);
+    TEST_ASSERT_EQUAL_HEX8(0x4A, out[1]);
+    TEST_ASSERT_EQUAL_HEX8(0x1A, out[2]);
+    TEST_ASSERT_EQUAL_MEMORY("Jen", &out[3], 3);
+
+    // The tag takes two bytes from the name: 29 left of 31, never past the 32 bytes.
+    len = encodeAdvertData(1, 0x1A4A, longName, out);
+    TEST_ASSERT_EQUAL_UINT32(ADVERT_DATA_MAX, len);
+    TEST_ASSERT_EQUAL_MEMORY(longName, &out[3], 29);
+    TEST_ASSERT_EQUAL_HEX8(0xEE, out[ADVERT_DATA_MAX]);
+
+    // ADVTAG OFF: no FEAT2 flag, the name right after the flags and 31 bytes long.
+    len = encodeAdvertData(1, 0, longName, out);
+    TEST_ASSERT_EQUAL_UINT32(ADVERT_DATA_MAX, len);
+    TEST_ASSERT_EQUAL_HEX8(1 | ADV_NAME_FLAG, out[0]);
+    TEST_ASSERT_EQUAL_MEMORY(longName, &out[1], 31);
+
+    // A two-byte character straddling the limit is dropped whole: 28 ASCII + "\xC3\xA9" leaves 28 name bytes.
+    char utf8[40];
+    memset(utf8, 'a', 28);
+    strcpy(&utf8[28], "\xC3\xA9z");
+    len = encodeAdvertData(1, 0x1A4A, utf8, out);
+    TEST_ASSERT_EQUAL_UINT32(3 + 28, len);
+}
+
 void setup()
 {
     UNITY_BEGIN();
@@ -210,6 +277,9 @@ void setup()
     RUN_TEST(test_advert_name_override);
     RUN_TEST(test_parse_trace_summary);
     RUN_TEST(test_policy_sanitize);
+    RUN_TEST(test_advert_tag_values);
+    RUN_TEST(test_advert_tag_on_by_default);
+    RUN_TEST(test_advert_data_layout);
     exit(UNITY_END());
 }
 

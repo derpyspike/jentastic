@@ -38,6 +38,10 @@
 #include "modules/NexusTxHook.h"
 #include "modules/NexusTeleDia.h"
 #include "mesh/NexusSfRelay.h"
+#if HAS_POWERBANK
+#include "graphics/draw/PowerBankPage.h"
+#include "power/PowerBank.h"
+#endif
 #if HAS_BLUETOOTH && defined(ARCH_NRF52) && !MESHTASTIC_EXCLUDE_BLUETOOTH
 #include <bluefruit.h> // /nexus BLE
 #elif HAS_BLUETOOTH && defined(ARCH_ESP32) && !MESHTASTIC_EXCLUDE_BLUETOOTH
@@ -1432,6 +1436,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             snprintf(replyMsg, sizeof(replyMsg), "JT: Invalid output filter target");
         }
     }
+#if !NEXUS_COMMAND_EXCLUDE_ZEROHOP
     else if (strncasecmp(cmd, "ZH ", 3) == 0 || strcasecmp(cmd, "ZH") == 0) {
         const char *p = skipToken(cmd);
 
@@ -1689,6 +1694,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                 maskCount(zero_hop_auto_client_mask));
         }
     }
+#endif
     else if (strcasecmp(cmd, "PSRAM") == 0) {
         uint32_t total = memGet.getPsramSize();
         if (total == 0) {
@@ -2989,6 +2995,30 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             } else {
                 snprintf(replyMsg, sizeof(replyMsg), "JT JENCORE: usage: TRACEALERT [ON|OFF]");
             }
+        } else if (strncasecmp(sub, "ADVTAG", 6) == 0 && (sub[6] == '\0' || sub[6] == ' ')) {
+            // FEAT2 firmware tag on all our ADVERTs; on by default, stored as an "off" bit so older vaults tag.
+            auto &jp = jenCoreVault::policy();
+            const char *arg = sub + 6;
+            while (*arg == ' ')
+                arg++;
+            const bool show = *arg == '\0';
+            if (!show && strcasecmp(arg, "ON") != 0 && strcasecmp(arg, "OFF") != 0) {
+                snprintf(replyMsg, sizeof(replyMsg), "JT JENCORE: usage: ADVTAG [ON|OFF]");
+            } else {
+                bool ok = true;
+                if (!show) {
+                    ::nexus::jen_core_policy::set(jp, ::nexus::jen_core_policy::FEATURE_ADVERT_TAG_OFF,
+                                                  strcasecmp(arg, "OFF") == 0);
+                    ok = jenCoreVault::savePolicy();
+                }
+                const uint16_t tag = ::nexus::jen_core_policy::advertFeat2(jp, JenCoreRepeater::ownFirmwareTag());
+                const char *saved = show ? "" : (ok ? " (saved)" : " (save failed)");
+                if (tag)
+                    snprintf(replyMsg, sizeof(replyMsg), "JT JENCORE: advtag ON, FEAT2 0x%04X (JenCore %s)%s", (unsigned)tag,
+                             xstr(APP_VERSION_SHORT), saved);
+                else
+                    snprintf(replyMsg, sizeof(replyMsg), "JT JENCORE: advtag OFF%s", saved);
+            }
         } else if (strncasecmp(sub, "BLOCK", 5) == 0 && (sub[5] == '\0' || sub[5] == ' ')) {
             auto &jp = jenCoreVault::policy();
             const char *arg = sub + 5;
@@ -3529,7 +3559,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             }
         } else {
             snprintf(replyMsg, sizeof(replyMsg),
-                     "JT JENCORE: Usage: JENCORE [ON/OFF|STATUS|POLICY|IDENTITY|NAME <name>|OFF|TRACEALERT ON/OFF|"
+                     "JT JENCORE: Usage: JENCORE [ON/OFF|STATUS|POLICY|IDENTITY|NAME <name>|OFF|TRACEALERT ON/OFF|ADVTAG ON/OFF|"
                      "BLOCK TRACE|PING|DISC ON/OFF|RELAY ON/OFF|PATHSIZE <1-3>|FLOODMAX <gen> <unscoped> <advert>|"
                      "DISCOVER|NEIGHBORS|TRACE [1|2|4] <hex>|PING <hex>|NEIGHBOR <n>|REGION ...|ADVERT ...|CONTACTS|"
                      "BURNER <hex6>|OFF|MULTIBURNER <hex6>...|OFF|ROUTE ON/OFF|HYBRID ON/OFF|CHANNELS ...|STATS]");
@@ -3739,9 +3769,11 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         APPEND_IF_DROP("BRNI", drop_br_nodeinfo);
         APPEND_IF_DROP("BRTL", drop_br_telemetry);
         APPEND_IF_DROP("BRPO", drop_br_position);
+#if !NEXUS_COMMAND_EXCLUDE_ZEROHOP
         APPEND_IF_DROP("ZH", isZeroHopEnabled());
         APPEND_IF_INV("P_OFF", shouldPreservePosition());
         APPEND_IF_INV("T_OFF", shouldPreserveTelemetry());
+#endif
 
         #undef APPEND_IF_DROP
         #undef APPEND_IF_INV
@@ -5388,6 +5420,26 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         uint32_t h  = s / 3600;  s %= 3600;
         uint32_t m  = s / 60;    s %= 60;
         snprintf(replyMsg, sizeof(replyMsg), "JT UPTIME: %ud %uh %um %us", d, h, m, s);
+    }
+    else if (strcasecmp(cmd, "POWERBANK") == 0 || strcasecmp(cmd, "PBANK") == 0) {
+#if HAS_POWERBANK
+        // Same lines as the power bank screen page, plus the cell temperature from the fuel gauge.
+        PowerBankStatus status;
+        PowerBankDetail detail;
+        const bool haveStatus = powerBank && powerBank->getStatus(status);
+        const bool haveDetail = powerBank && powerBank->getDetail(detail);
+        static char lines[graphics::PowerBankPage::PAGE_LINES][graphics::PowerBankPage::PAGE_LINE_CHARS];
+        const uint8_t count = graphics::PowerBankPage::formatLines(haveStatus, status, haveDetail, detail, lines);
+        size_t l = snprintf(replyMsg, sizeof(replyMsg), "JT POWERBANK:");
+        for (uint8_t i = 0; i < count && l < sizeof(replyMsg); i++)
+            l += snprintf(replyMsg + l, sizeof(replyMsg) - l, "\n%s", lines[i]);
+        if (haveDetail && detail.hasBatteryTemperature && l < sizeof(replyMsg)) {
+            const int t = detail.batteryTempTenthsC;
+            snprintf(replyMsg + l, sizeof(replyMsg) - l, "\nCell %s%d.%dC", t < 0 ? "-" : "", abs(t) / 10, abs(t) % 10);
+        }
+#else
+        snprintf(replyMsg, sizeof(replyMsg), "JT POWERBANK: no power bank on this board");
+#endif
     }
     else if (strcasecmp(cmd, "ROLE") == 0) {
         snprintf(replyMsg, sizeof(replyMsg), "JT ROLE: %s (%u)", getRoleName(config.device.role), (uint32_t)config.device.role);
@@ -8370,6 +8422,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             }
         }
     }
+#if !NEXUS_COMMAND_EXCLUDE_PACKETSTATS
     else if (strcasecmp(cmd, "HOPMATRIX") == 0 || strcasecmp(cmd, "HM") == 0) {
         startPaging(mp.to == myNodeInfo.my_node_num ? mp.from : 0xFFFFFFFF, mp.channel, replyId, "Hop Matrix");
         appendPaging("S\\U: 0 1 2 3 4 5 6 7\n");
@@ -8648,6 +8701,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         memset(rateBuf, 0, sizeof(rateBuf));
         memset(&sortKey, 0, sizeof(sortKey));
     }
+#endif
     else if (strncasecmp(cmd, "SENDSTATUS ", 11) == 0) {
         // Nexus-28002 (2026-08-22): send a freeform text as a Node Status
         // message (portnum NODE_STATUS_APP). Status text is capped at 79 chars by
@@ -8662,6 +8716,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             snprintf(replyMsg, sizeof(replyMsg), "JT: Status sent (%zu chars)", strlen(p));
         }
     }
+#if !NEXUS_COMMAND_EXCLUDE_PACKETSTATS
     else if (strncasecmp(cmd, "STATUSPS ", 9) == 0 || strcasecmp(cmd, "STATUSPS") == 0) {
         // Nexus-28002 (2026-08-22): build the top-N SPS row (same data
         // /nexus SPS reads) and send it as a Node Status message. Default N=5.
@@ -8760,6 +8815,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             }
         }
     }
+#endif
     else if (strncasecmp(cmd, "NODECRC ", 8) == 0 || strcasecmp(cmd, "NODECRC") == 0) {
         // Nexus-28002 (2026-08-22): /nexus NODECRC <base64-pubkey>
         // Compute the 2.8 deterministic NodeNum = crc32(public_key). Mirrors
@@ -8883,9 +8939,11 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         }
     }
     else if (strcasecmp(cmd, "CLRSTATS") == 0 || strcasecmp(cmd, "CS") == 0) {
+#if !NEXUS_COMMAND_EXCLUDE_PACKETSTATS
         memset(nexus_hop_matrix, 0, sizeof(nexus_hop_matrix));
         memset(nexus_port_stats, 0, sizeof(nexus_port_stats));
         memset(nexus_port_bytes, 0, sizeof(nexus_port_bytes));
+#endif
         memset(nexus_transport_stats, 0, sizeof(nexus_transport_stats));
         if (RadioLibInterface::instance) {
             memset(RadioLibInterface::instance->chipStateCount, 0, sizeof(RadioLibInterface::instance->chipStateCount));
@@ -8969,9 +9027,13 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         rl_pass_position = 0;
         rl_pass_telemetry = 0;
         rl_pass_private = 0;
+#if !NEXUS_COMMAND_EXCLUDE_RELAYSTATS
         memset(relay_stats, 0, sizeof(relay_stats));
+#endif
+#if !NEXUS_COMMAND_EXCLUDE_CHS
         memset(channel_stats, 0, sizeof(channel_stats));
         memset(channel_bytes, 0, sizeof(channel_bytes));
+#endif
         memset(cr_stats, 0, sizeof(cr_stats));
         mqtt_ok_on = 0;
         mqtt_ok_off_flag_on = 0;
@@ -8991,19 +9053,24 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         nexus_mqtt_blocked_stats = 0;
         rx_private_count = 0;
         rx_total_count = 0;
+#if !NEXUS_COMMAND_EXCLUDE_NOISE
         // Noise floor sampling data + counters
         memset(noise_samples, 0, sizeof(noise_samples));
         noise_sample_count = 0;
         noise_retry_count = 0;
+#endif
 
         // Anchor SPS/SCHS "since-clear" rate windows to right now. CS zeroes
         // the live counters above; these timestamps tell the next SPS/SCHS
         // call when the window started so pph/bph are computed on the fly.
         sps_last_clear_ms = Time::getMillis();
+#if !NEXUS_COMMAND_EXCLUDE_CHS
         schs_last_clear_ms = sps_last_clear_ms;
+#endif
 
         snprintf(replyMsg, sizeof(replyMsg), "JT: All tactical stats cleared.");
     }
+#if !NEXUS_COMMAND_EXCLUDE_CHS
     else if (strcasecmp(cmd, "CHANNELSTATS") == 0 || strcasecmp(cmd, "CHS") == 0) {
         struct ChBytesFmt {
             static const char* b(uint32_t bytes, char *out, size_t outSize) {
@@ -9201,6 +9268,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         memset(rateBuf, 0, sizeof(rateBuf));
         memset(&sortChKey, 0, sizeof(sortChKey));
     }
+#endif
     else if (strcasecmp(cmd, "TRANSSTATS") == 0 || strcasecmp(cmd, "TS") == 0) {
         static const char* transNames[] = {
             "INTL", "LORA", "ALT1", "ALT2", "ALT3", "MQTT", "UDP", "API"
@@ -9366,6 +9434,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         snprintf(replyMsg, sizeof(replyMsg), "JT: Paging firewall stats...");
         memset(line, 0, sizeof(line));
     }
+#if !NEXUS_COMMAND_EXCLUDE_RELAYSTATS
     else if (strncasecmp(cmd, "RELAYS ", 7) == 0 || strcasecmp(cmd, "RELAYS") == 0 ||
              strncasecmp(cmd, "RY ", 3) == 0 || strcasecmp(cmd, "RY") == 0) {
         int off = (strncasecmp(cmd, "RY", 2) == 0) ? 2 : 6;
@@ -9415,6 +9484,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             snprintf(replyMsg, sizeof(replyMsg), "JT: Paging RELAYS (%u active) to mesh...", totalNonZero);
         }
     }
+#endif
     else if (strcasecmp(cmd, "WIFIOTA") == 0 || strcasecmp(cmd, "OTA") == 0 ||
              strcasecmp(cmd, "OTAINFO") == 0) {
         // ESP32-only: report the OTA loader installed at the ota_1 partition.
@@ -9460,6 +9530,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         appendPaging(cmdBuf.sensBuf);
         snprintf(replyMsg, sizeof(replyMsg), "JT: Paging sensors...");
     }
+#if !NEXUS_COMMAND_EXCLUDE_RELAYSTATS
     else if (strncasecmp(cmd, "SORTEDRELAYSTATS ", 17) == 0 || strcasecmp(cmd, "SORTEDRELAYSTATS") == 0 ||
              strncasecmp(cmd, "SRY ", 4) == 0 || strcasecmp(cmd, "SRY") == 0) {
         // Sorted counterpart of RY/RELAYS. Optional tail = top N limit.
@@ -9557,6 +9628,8 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             }
         }
     }
+#endif
+#if !NEXUS_COMMAND_EXCLUDE_PACKETSTATS
     else if (strncasecmp(cmd, "RSSILOG ", 8) == 0 || strcasecmp(cmd, "RSSILOG") == 0 ||
              strncasecmp(cmd, "PL ", 3) == 0 || strcasecmp(cmd, "PL") == 0) {
         // Shortcut 'PL' = "Ping Log" (RSSI history per packet). The previous
@@ -9594,6 +9667,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         memset(entry, 0, sizeof(entry));
         snprintf(replyMsg, sizeof(replyMsg), "JT: Paging RSSILOG (%d entries) to mesh...", requestedCount);
     }
+#endif
     else if (strcasecmp(cmd, "CHASH") == 0 || strcasecmp(cmd, "CH") == 0 || strcasecmp(cmd, "CHANNELS") == 0 || strcasecmp(cmd, "CHHASHES") == 0) {
         bool showHashes = (strcasecmp(cmd, "CHASH") == 0 || strcasecmp(cmd, "CHANNELS") == 0 || strcasecmp(cmd, "CHHASHES") == 0);
         memset(shared_buf, 0, sizeof(shared_buf));
@@ -10352,6 +10426,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             snprintf(replyMsg, sizeof(replyMsg), "JT: Paging ignore list (%d nodes)...", nexus_ignore_count);
         }
     }
+#if !NEXUS_COMMAND_EXCLUDE_HELP
     else if (strncasecmp(cmd, "HELP ", 5) == 0 || strcasecmp(cmd, "HELP") == 0) {
         const char *sub = (strlen(cmd) > 5) ? cmd + 5 : "";
         while (*sub == ' ') sub++;
@@ -10363,7 +10438,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             appendPaging("SIGINT: RSSILOG, NETSCAN, CLIENTSCAN, FREQSCAN, NOISE, PPING, CHASH, DBINFO, MODULES, INFRA, RELAYS, SRELAY, SEARCHKEY, HOPSTATS, TRANSSTATS, CHANNELSTATS, SORTEDCHANNELSTATS, SORTEDPACKETSTATS, LORACHIPSTATS\n");
             appendPaging("SEND: TEXTC, DM, REDIRECT (R), SENDPOS, SENDNODE\n");
             appendPaging("ADMIN: SKEY, DM-FORWARD, SAVE, LOAD, BD, SETCHNAME, SETCHPSK, ADDCH, DELCH, SETROLE, VOLT, SPLIT, APC, SETPOWER, OKTOMQTT, BELL, PLAY, STARWARS, FULLCONFIGDUMP\n");
-            appendPaging("SYSTEM: SYS, HW, TELEMETRY, POS, INFO, COMPILATION, VAULT, STATS, SS, VS, HEAP, NODES, FNODE, GROUP, TIME, UTIL, PHONE, PMGT, SMI, GPIO, WIFIOTA, MCUINFO, SENSORS, TELEDIA\n");
+            appendPaging("SYSTEM: SYS, HW, TELEMETRY, POS, INFO, COMPILATION, VAULT, STATS, SS, VS, HEAP, NODES, FNODE, GROUP, TIME, UTIL, PHONE, PMGT, SMI, GPIO, WIFIOTA, MCUINFO, SENSORS, TELEDIA, POWERBANK\n");
             appendPaging("TARGETS: FAV, UNFAV, IGNORE, UNIGNORE, NIGN\n");
             appendPaging("STORAGE: LS, RM, CAT, FS\n");
 #if NEXUS_ENABLE_JENWAN
@@ -10564,6 +10639,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             snprintf(replyMsg, sizeof(replyMsg), "JT: No help for '%s'", sub);
         }
     }
+#endif
     else if (strcasecmp(cmd, "TIME") == 0) {
         uint32_t utc = getTime(false);
         uint32_t local = getTime(true);
@@ -10944,6 +11020,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             snprintf(replyMsg, sizeof(replyMsg), "JT PPING: ON|OFF|RSSI|SNR|FREQERR|FLAGS|OM|DIRECT IGNORE|IGNORE REMOTE|ALLOWDM|SETHEX|GETHEX");
         }
     }
+#if !NEXUS_COMMAND_EXCLUDE_WATCH
     else if (strncasecmp(cmd, "WATCH ", 6) == 0 || strcasecmp(cmd, "WATCH") == 0) {
         const char *sub = cmd + 6;
         while (*sub == ' ') sub++;
@@ -11141,6 +11218,8 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             snprintf(replyMsg, sizeof(replyMsg), "JT WATCH: ADD|DEL|LIST|CLEAR|RESET|STATS|ALL");
         }
     }
+#endif
+#if !NEXUS_COMMAND_EXCLUDE_NETSCAN
     else if (strcasecmp(cmd, "NETSCAN") == 0) {
         if (netscan_active) {
             snprintf(replyMsg, sizeof(replyMsg), "JT: Scan already in progress (%us left)",
@@ -11172,6 +11251,8 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             }
         }
     }
+#endif
+#if !NEXUS_COMMAND_EXCLUDE_CLIENTSCAN
     else if (strncasecmp(cmd, "CLIENTSCAN", 10) == 0) {
         if (clientscan_active) {
             snprintf(replyMsg, sizeof(replyMsg), "JT: ClientScan in progress (%us left)",
@@ -11240,6 +11321,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             }
         }
     }
+#endif
 #if NEXUS_ENABLE_JENTAG
     else if (strncasecmp(cmd, "JENTAG", 6) == 0 && (cmd[6] == '\0' || cmd[6] == ' ')) {
         const char *p = cmd + 6;
@@ -11287,6 +11369,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         }
     }
 #endif
+#if !NEXUS_COMMAND_EXCLUDE_NOISE
     else if (strncasecmp(cmd, "FREQSCAN ", 9) == 0) {
         if (freqscan_active || noise_sampling_active) {
             snprintf(replyMsg, sizeof(replyMsg), "JT: Radio busy.");
@@ -11357,6 +11440,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             setIntervalFromNow(10); // High-speed snapshot
         }
     }
+#endif
     else if (strncasecmp(cmd, "TM", 2) == 0) {
         const char *p = cmd + 2;
         while (*p == ' ') p++;

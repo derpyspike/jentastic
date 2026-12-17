@@ -281,10 +281,14 @@ NexusModule::NexusModule()
     inputEventObserver = new CallbackObserver<NexusModule, const InputEvent *>(this, &NexusModule::onInputEvent);
 
     // Initialize relay stats
+#if !NEXUS_COMMAND_EXCLUDE_RELAYSTATS
     memset(relay_stats, 0, sizeof(relay_stats));
+#endif
+#if !NEXUS_COMMAND_EXCLUDE_PACKETSTATS
     memset(nexus_hop_matrix, 0, sizeof(nexus_hop_matrix));
     memset(nexus_port_stats, 0, sizeof(nexus_port_stats));
     memset(nexus_port_bytes, 0, sizeof(nexus_port_bytes));
+#endif
     memset(nexus_transport_stats, 0, sizeof(nexus_transport_stats));
     mqtt_ok_on = 0;
     mqtt_ok_off_flag_on = 0;
@@ -381,14 +385,18 @@ NexusModule::NexusModule()
     nexus_mqtt_blocked_stats = 0;
     rx_private_count = 0;
     rx_total_count = 0;
+#if !NEXUS_COMMAND_EXCLUDE_NOISE
     // Noise floor sampling data + counters
     memset(noise_samples, 0, sizeof(noise_samples));
     noise_sample_count = 0;
     noise_retry_count = 0;
+#endif
 
+#if !NEXUS_COMMAND_EXCLUDE_WATCH
     // Watchlist SIGINT (RAM only)
     watchlistCount = 0;
     for(int i=0; i<8; i++) targetWatchlist[i].nodeID = 0;
+#endif
 
     // Nexus: Capture boot parameters and restore vault
     loadVault();
@@ -590,8 +598,12 @@ void NexusModule::updateStats(const meshtastic_MeshPacket &mp) {
         uint8_t rid = (uint8_t)(mp.relay_node & 0xFF);
         uint8_t usedHops = (mp.hop_start >= mp.hop_limit) ? (mp.hop_start - mp.hop_limit) : 0;
 
+#if !NEXUS_COMMAND_EXCLUDE_RELAYSTATS
         if (usedHops == 0) relay_stats[rid].direct++;
         else relay_stats[rid].relayed++;
+#else
+        (void)rid;
+#endif
 
         // mp->rx_coding_rate is populated by the radio driver's addReceiveMetadata() via
         // lora.getLoRaRxHeaderInfo(&cr, &hasCRC). Counts display-domain CR 5..8 only (short
@@ -605,16 +617,20 @@ void NexusModule::updateStats(const meshtastic_MeshPacket &mp) {
             else                cr_stats[crIdx][1]++; // relayed
         }
 
+#if !NEXUS_COMMAND_EXCLUDE_PACKETSTATS
         if (usedHops < 8 && mp.hop_start < 8) {
             nexus_hop_matrix[mp.hop_start][usedHops]++;
         }
+#endif
 
+#if !NEXUS_COMMAND_EXCLUDE_CHS
         channel_stats[mp.channel]++;
         uint32_t bytes = (mp.which_payload_variant == meshtastic_MeshPacket_decoded_tag)
                          ? mp.decoded.payload.size
                          : (mp.which_payload_variant == meshtastic_MeshPacket_encrypted_tag)
                            ? mp.encrypted.size : 0;
         channel_bytes[mp.channel] += bytes;
+#endif
     }
 
     uint32_t t = mp.transport_mechanism;
@@ -711,6 +727,7 @@ void NexusModule::updateStats(const meshtastic_MeshPacket &mp) {
             case meshtastic_PortNum_CAYENNE_APP: idx = 28; break;
             case 0: idx = 15; break;
         }
+#if !NEXUS_COMMAND_EXCLUDE_PACKETSTATS
         if (idx >= 0 && idx < 32) {
             nexus_port_stats[idx]++;
             uint32_t bytes = (mp.which_payload_variant == meshtastic_MeshPacket_decoded_tag)
@@ -719,6 +736,9 @@ void NexusModule::updateStats(const meshtastic_MeshPacket &mp) {
                                ? mp.encrypted.size : 0;
             nexus_port_bytes[idx] += bytes;
         }
+#else
+        (void)idx;
+#endif
     }
 }
 
@@ -728,6 +748,9 @@ bool NexusModule::checkReplay(uint32_t id)
 }
 
 void NexusModule::sniffPacket(const meshtastic_MeshPacket &mp) {
+#if NEXUS_COMMAND_EXCLUDE_CLIENTSCAN
+    (void)mp;
+#else
     if (clientscan_active && mp.id == clientscan_target_id) {
         // Record repeat
         if (clientscan_count < 50) {
@@ -754,10 +777,12 @@ void NexusModule::sniffPacket(const meshtastic_MeshPacket &mp) {
             setIntervalFromNow(100); // Wake up ASAP if we are active
         }
     }
+#endif
 }
 
 bool NexusModule::wantPacket(const meshtastic_MeshPacket *p) {
     noteTierRequest(p);
+#if !NEXUS_COMMAND_EXCLUDE_NETSCAN
     // Nexus: NETSCAN Collection (with deduplication)
     if (netscan_active && p->from != 0 && p->from != myNodeInfo.my_node_num) {
         bool found = false;
@@ -783,6 +808,7 @@ bool NexusModule::wantPacket(const meshtastic_MeshPacket *p) {
             e.relay = (uint8_t)(p->relay_node & 0xFF);
         }
     }
+#endif
 
     // Nexus: Skip-Skip-Handle logic (Reverse skipHandle)
     if (skip_skip_handle) {
@@ -870,6 +896,9 @@ int NexusModule::onInputEvent(const InputEvent *event) {
 
 void NexusModule::updateSigint(const meshtastic_MeshPacket &mp) {
     // Only log packets from other nodes
+#if NEXUS_COMMAND_EXCLUDE_PACKETSTATS
+    (void)mp;
+#else
     if (mp.from == 0 || mp.from == myNodeInfo.my_node_num) return;
 
     NexusSignalEntry &e = nexus_sigint_log[nexus_sigint_idx];
@@ -885,9 +914,13 @@ void NexusModule::updateSigint(const meshtastic_MeshPacket &mp) {
     e.relay_node = mp.relay_node;
     nexus_sigint_idx = (nexus_sigint_idx + 1) % 32;
     if (nexus_sigint_count < 32) nexus_sigint_count++;
+#endif
 }
 
 void NexusModule::updateTargetStats(const meshtastic_MeshPacket &mp) {
+#if NEXUS_COMMAND_EXCLUDE_WATCH
+    (void)mp;
+#else
     if (watchlistCount == 0) return;
 
     for (int i = 0; i < 8; i++) {
@@ -966,6 +999,7 @@ void NexusModule::updateTargetStats(const meshtastic_MeshPacket &mp) {
             break;
         }
     }
+#endif
 }
 
 
@@ -2071,6 +2105,7 @@ static const size_t NEXUS_PREFIX_ROOTS_COUNT = sizeof(NEXUS_PREFIX_ROOTS) / size
 // a demoted node's stale bit is removed only via ZH CLEAR ROUTER/CLIENT -
 // never auto-cleared, because the masks are keyed on the last byte and an
 // auto-clear keyed on one node could erase a colliding node's bit.
+#if !NEXUS_COMMAND_EXCLUDE_ZEROHOP
 void NexusModule::populateAutoZeroHopMasks(uint32_t nodeNum)
 {
     meshtastic_NodeInfoLite *node = nodeDB->getMeshNode(nodeNum);
@@ -2138,6 +2173,7 @@ static bool heardDirectZeroHop(const meshtastic_MeshPacket &mp)
         return false;
     }
 }
+#endif // NEXUS_COMMAND_EXCLUDE_ZEROHOP
 
 ProcessMessage NexusModule::handleReceived(const meshtastic_MeshPacket &mp) {
     // TELEDIA (daily telemetry part on a Nexus channel): relayed like any packet, written to the log for the PC, never
@@ -2157,9 +2193,11 @@ ProcessMessage NexusModule::handleReceived(const meshtastic_MeshPacket &mp) {
     // router/client auto-mask. Not channel-gated - roles are mesh-wide. Sender
     // absent from NodeDB yet (NODEINFO not ingested) is skipped; the next
     // direct packet from it catches up.
+#if !NEXUS_COMMAND_EXCLUDE_ZEROHOP
     if (mp.from != 0 && mp.from != myNodeInfo.my_node_num && heardDirectZeroHop(mp)) {
         populateAutoZeroHopMasks(mp.from);
     }
+#endif
 
     // Nexus: AUTO_FAV_NEXUS / AUTO_FAV_TRUSTED — Nexus-28004, 2026-08-30.
     // Run before any portnum guard so this fires for every decoded packet
@@ -3080,6 +3118,7 @@ int32_t NexusModule::runOnce() {
         }
         paging_next_send = now + 2000;
     }
+#if !NEXUS_COMMAND_EXCLUDE_NETSCAN
     if (netscan_active && (now - netscan_start > 60000)) {
         netscan_active = false; // Stop collection FIRST (ESP32 Atomic)
 
@@ -3134,7 +3173,9 @@ int32_t NexusModule::runOnce() {
             sendReply(netscanReply, buf, len, false);
         }
     }
+#endif
 
+#if !NEXUS_COMMAND_EXCLUDE_CLIENTSCAN
     if (clientscan_active && (now - clientscan_start > clientscan_duration_ms)) {
         clientscan_active = false; // Stop collection FIRST (ESP32 Atomic)
 
@@ -3195,6 +3236,9 @@ int32_t NexusModule::runOnce() {
         }
     }
 
+#endif
+
+#if !NEXUS_COMMAND_EXCLUDE_NOISE
     // 6. Tactical Noise Floor Sampling
     if (noise_sampling_active && Throttle::deadlinePassedAt(now, noise_sampling_next)) {
         // Safety: Timeout after 15s or too many retries (300)
@@ -3294,6 +3338,8 @@ int32_t NexusModule::runOnce() {
         }
     }
 
+#endif
+
     // Dynamic thread scheduling based on active tactical tasks!
 
     // 7. Nexus-Cron Scheduler
@@ -3383,7 +3429,11 @@ int32_t NexusModule::runOnce() {
 
     if (noise_sampling_active || freqscan_active)
         return 50;
-    if (netscan_active || clientscan_active || pendingReply.active || pendingLoRaConfig || macro_running_cmd[0] || paging_ptr ||
+    if (
+#if !NEXUS_COMMAND_EXCLUDE_NETSCAN
+        netscan_active ||
+#endif
+        clientscan_active || pendingReply.active || pendingLoRaConfig || macro_running_cmd[0] || paging_ptr ||
         pagingWindow.hasMore())
         return 100;
     return 1000; // Default idle sleep
@@ -3852,16 +3902,18 @@ const char* NexusModule::getResetReason() {
         default:              return "UNKNOWN";
     }
 #elif defined(ARCH_NRF52)
-    uint32_t why = NRF_POWER->RESETREAS;
-    if (why & 0x01) return "PIN";
-    if (why & 0x02) return "WDT";
-    if (why & 0x04) return "SREQ";
-    if (why & 0x08) return "LOCKUP";
-    if (why & 0x10) return "OFF";
-    if (why & 0x20) return "LPCOMP";
-    if (why & 0x40) return "DIF";
-    if (why & 0x80) return "NFC";
-    return "POR";
+    // The core clears RESETREAS before setup(); read its cached copy. Bits per the nRF52840 POWER chapter.
+    uint32_t why = readResetReason();
+    if (why & POWER_RESETREAS_RESETPIN_Msk) return "PIN";
+    if (why & POWER_RESETREAS_DOG_Msk) return "WDT";
+    if (why & POWER_RESETREAS_SREQ_Msk) return "SREQ";
+    if (why & POWER_RESETREAS_LOCKUP_Msk) return "LOCKUP";
+    if (why & POWER_RESETREAS_OFF_Msk) return "OFF";
+    if (why & POWER_RESETREAS_LPCOMP_Msk) return "LPCOMP";
+    if (why & POWER_RESETREAS_DIF_Msk) return "DIF";
+    if (why & POWER_RESETREAS_NFC_Msk) return "NFC";
+    if (why & POWER_RESETREAS_VBUS_Msk) return "VBUS";
+    return "POR"; // no flag set: power-on or brownout
 #else
     return "N/A";
 #endif

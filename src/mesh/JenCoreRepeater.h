@@ -232,7 +232,10 @@ class JenCoreRepeater
      * Mesh::createAdvert does. flood=false gives a zero-hop advert (route DIRECT, empty path) that only direct
      * neighbours hear, like a JenCore repeater's local advert. Returns the frame length, or 0 if it does not fit.
      */
-    size_t buildAdvert(uint8_t *out, size_t outLen, const char *name, uint32_t timestamp, bool flood);
+    /// `feat2` != 0 goes in the FEAT2 field (the JENCORE ADVTAG firmware tag), before the name.
+    size_t buildAdvert(uint8_t *out, size_t outLen, const char *name, uint32_t timestamp, bool flood, uint16_t feat2 = 0);
+    /// This build's FEAT2 firmware tag (JenCorePolicy.h advertTag).
+    static uint16_t ownFirmwareTag();
 
     /**
      * Queue one of our own frames (ADVERT, discovery reply, companion text), due after delayMs. Not counted as a relay

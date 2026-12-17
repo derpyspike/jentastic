@@ -27,9 +27,10 @@ enum : uint64_t {
     FEATURE_ROUTE_INTERVENE = 1ull << 6, // claim direct next hops carrying any burner alias
     FEATURE_FAKE_RANDOM = 1ull << 7,     // reserved
     FEATURE_FAKE_FIXED = 1ull << 8,      // reserved
+    FEATURE_ADVERT_TAG_OFF = 1ull << 9,  // ADVERTs leave out the FEAT2 firmware tag; a set bit is off, so older vaults tag
 };
 
-constexpr uint64_t ALL_FEATURES_MASK = (FEATURE_FAKE_FIXED << 1) - 1;
+constexpr uint64_t ALL_FEATURES_MASK = (FEATURE_ADVERT_TAG_OFF << 1) - 1;
 
 constexpr size_t NAME_LEN = 32;    // ADVERT app-data is 32 bytes: type + 31 name bytes
 constexpr size_t BURNER_SLOTS = 8; // up to eight aliases
@@ -151,6 +152,64 @@ inline bool matchesNextHop(const Policy &p, const uint8_t *entry, uint8_t size, 
 inline const char *advertName(const Policy &p, const char *fallback)
 {
     return (has(p, FEATURE_NAME_SET) && p.name[0]) ? p.name : fallback;
+}
+
+/// FEAT2 firmware tag in our ADVERTs, ZephCore's layout (1.19.1, marker 'Z') with 'J' for JenCore: low byte 'J',
+/// high byte (upstream patch << 3) | min(Nexus release, 7). Nexus build 302 is upstream patch 3, release 2: 0x1A4A.
+constexpr uint8_t ADVERT_TAG_MARKER = 'J';
+constexpr uint8_t ADVERT_TAG_MAX_PATCH = 31;
+
+constexpr uint16_t advertTag(uint16_t build)
+{
+    const uint16_t patch = build / 100 > ADVERT_TAG_MAX_PATCH ? ADVERT_TAG_MAX_PATCH : build / 100;
+    const uint16_t release = build % 100 > 7 ? 7 : build % 100;
+    return (uint16_t)(ADVERT_TAG_MARKER | ((patch << 3) | release) << 8);
+}
+
+/// The build number of a "major.minor.build" version, 0 when it has none.
+constexpr uint16_t versionBuild(const char *version)
+{
+    int dots = 0;
+    while (*version && dots < 2)
+        dots += *version++ == '.';
+    uint16_t build = 0;
+    while (*version >= '0' && *version <= '9')
+        build = build * 10 + (*version++ - '0');
+    return build;
+}
+
+/// The FEAT2 value for our ADVERTs under policy `p`: `ownTag`, or 0 (no FEAT2) after JENCORE ADVTAG OFF.
+inline uint16_t advertFeat2(const Policy &p, uint16_t ownTag)
+{
+    return has(p, FEATURE_ADVERT_TAG_OFF) ? 0 : ownTag;
+}
+
+constexpr size_t ADVERT_DATA_MAX = 32; // upstream MAX_ADVERT_DATA_SIZE
+constexpr uint8_t ADV_FEAT2_FLAG = 0x40;
+constexpr uint8_t ADV_NAME_FLAG = 0x80;
+
+/// ADVERT app data in upstream AdvertDataBuilder order: flags (node type, FEAT2 and name bits), FEAT2 little-endian
+/// when `feat2` != 0, then the UTF-8 name in what is left of the 32 bytes, never cut inside a character. No position:
+/// JenCore adverts never carry one. Returns the length written to `out` (ADVERT_DATA_MAX bytes).
+inline size_t encodeAdvertData(uint8_t nodeType, uint16_t feat2, const char *name, uint8_t out[ADVERT_DATA_MAX])
+{
+    size_t len = 1;
+    out[0] = nodeType;
+    if (feat2) {
+        out[0] |= ADV_FEAT2_FLAG;
+        out[len++] = (uint8_t)(feat2 & 0xFF);
+        out[len++] = (uint8_t)(feat2 >> 8);
+    }
+    if (name && name[0] != 0) {
+        const size_t full = strlen(name);
+        size_t nameLen = full > ADVERT_DATA_MAX - len ? ADVERT_DATA_MAX - len : full;
+        while (nameLen > 0 && nameLen < full && ((uint8_t)name[nameLen] & 0xC0) == 0x80)
+            nameLen--;
+        out[0] |= ADV_NAME_FLAG;
+        memcpy(&out[len], name, nameLen);
+        len += nameLen;
+    }
+    return len;
 }
 
 /// Parsed TRACE header. `requestedHops` is the hash list in the payload;

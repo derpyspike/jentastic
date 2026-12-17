@@ -1246,7 +1246,9 @@ bool RadioLibInterface::sendJenCoreAdvertNow(bool flood)
     }
     uint8_t raw[JenCoreRepeater::MAX_FRAME_LEN];
     jencoreRepeater.setNodeType(JenCoreRepeater::nodeTypeForRole(config.device.role));
-    size_t len = jencoreRepeater.buildAdvert(raw, sizeof(raw), name, now, flood);
+    // FEAT2 firmware tag unless JENCORE ADVTAG OFF.
+    const uint16_t feat2 = ::nexus::jen_core_policy::advertFeat2(jenCoreVault::policy(), JenCoreRepeater::ownFirmwareTag());
+    size_t len = jencoreRepeater.buildAdvert(raw, sizeof(raw), name, now, flood, feat2);
     if (len == 0 || !jencoreRepeater.queueOwnFrame(raw, len)) {
         LOG_WARN("JenCore ADVERT not queued (len=%u)", (unsigned)len);
         return false;
@@ -1326,7 +1328,9 @@ uint32_t RadioLibInterface::jencoreAdvertTick()
     uint8_t raw[JenCoreRepeater::MAX_FRAME_LEN];
     // The device role decides how JenCore sees us: a router is a repeater, anything else a companion to message.
     jencoreRepeater.setNodeType(JenCoreRepeater::nodeTypeForRole(config.device.role));
-    size_t len = jencoreRepeater.buildAdvert(raw, sizeof(raw), name, now, floodDue);
+    // FEAT2 firmware tag unless JENCORE ADVTAG OFF.
+    const uint16_t feat2 = ::nexus::jen_core_policy::advertFeat2(jenCoreVault::policy(), JenCoreRepeater::ownFirmwareTag());
+    size_t len = jencoreRepeater.buildAdvert(raw, sizeof(raw), name, now, floodDue, feat2);
     if (len == 0 || !jencoreRepeater.queueOwnFrame(raw, len)) {
         LOG_WARN("JenCore ADVERT could not be built or queued");
         return JENCORE_ADVERT_RETRY_MS;

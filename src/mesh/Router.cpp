@@ -276,7 +276,7 @@ bool Router::shouldDecrementHopLimit(const meshtastic_MeshPacket *p)
         return true;
     }
 
-#if HAS_NEXUS
+#if HAS_NEXUS && !NEXUS_COMMAND_EXCLUDE_ZEROHOP
     // Nexus port: Zero-Hop preservation. If the previous relay is configured as a Nexus Zero-Hop
     // node, preserve hop_limit (return false = don't decrement). Position/telemetry overrides
     // consult the Nexus config (shouldPreservePosition/shouldPreserveTelemetry) and fall through

@@ -11,6 +11,29 @@
 #include "concurrency/Lock.h"
 #include "concurrency/OSThread.h"
 #include "configuration.h"
+
+// NEXUS_THIN_MOBILE: thin mobile nodes (tight flash/RAM nRF52). Turns on the command excludes below; each can
+// also be set on its own. 0 or undefined keeps the feature.
+#if NEXUS_THIN_MOBILE
+#ifndef NEXUS_COMMAND_EXCLUDE_CHS
+#define NEXUS_COMMAND_EXCLUDE_CHS 1 // CHANNELSTATS / SORTEDCHANNELSTATS and the per-channel counters
+#endif
+#ifndef NEXUS_COMMAND_EXCLUDE_NETSCAN
+#define NEXUS_COMMAND_EXCLUDE_NETSCAN 1 // NETSCAN and its 50-entry table
+#endif
+#ifndef NEXUS_COMMAND_EXCLUDE_HELP
+#define NEXUS_COMMAND_EXCLUDE_HELP 1 // HELP and its texts
+#endif
+#ifndef NEXUS_COMMAND_EXCLUDE_ZEROHOP
+#define NEXUS_COMMAND_EXCLUDE_ZEROHOP 1 // ZH, its Router hop preservation and the auto masks
+#endif
+#endif
+// Standalone excludes, not part of NEXUS_THIN_MOBILE:
+// NEXUS_COMMAND_EXCLUDE_PACKETSTATS  HOPMATRIX, HOPSTATS, PACKETSTATS, SPS, STATUSPS, RSSILOG and their counters
+// NEXUS_COMMAND_EXCLUDE_RELAYSTATS   RELAYS/RY, SORTEDRELAYSTATS/SRY and the 256-entry relay table
+// NEXUS_COMMAND_EXCLUDE_CLIENTSCAN   CLIENTSCAN and its 50-entry table
+// NEXUS_COMMAND_EXCLUDE_WATCH        WATCH and its 8-node watchlist
+// NEXUS_COMMAND_EXCLUDE_NOISE        NOISE, FREQSCAN and the 100-sample buffer
 #include "detect/ScanI2CConsumer.h"
 #if NEXUS_ENABLE_JENCORE_SNIFFER
 #include "mesh/JenCoreRepeater.h"
@@ -383,10 +406,12 @@ public:
     bool skip_skip_handle = false; // Reversed toggle for skipHandle logic
 
     // NETSCAN state
+#if !NEXUS_COMMAND_EXCLUDE_NETSCAN
     bool netscan_active = false;
     uint32_t netscan_start = 0;
     uint32_t netscan_reply_to = 0;
     uint32_t netscan_reply_ch = 0;
+#endif
 
     // CLIENTSCAN state
     struct NexusClientScanEntry {
@@ -399,12 +424,14 @@ public:
         uint8_t hop_limit;
         uint8_t hop_start;
     };
-    bool clientscan_active = false;
+    bool clientscan_active = false; // stays false when CLIENTSCAN is excluded
+#if !NEXUS_COMMAND_EXCLUDE_CLIENTSCAN
     uint32_t clientscan_start = 0;
     uint32_t clientscan_target_id = 0;
     uint32_t clientscan_duration_ms = 100000;
     NexusClientScanEntry clientscan_db[50];
     uint8_t clientscan_count = 0;
+#endif
 
     void sniffPacket(const meshtastic_MeshPacket &mp);
     void updateTargetStats(const meshtastic_MeshPacket &mp);
@@ -436,8 +463,10 @@ public:
         uint32_t hopDist[8] = {0};
         uint32_t portDist[8] = {0}; // 0:NI, 1:POS, 2:TEL, 3:TXT, 4:ADM, 5:RT, 6:SF, 7:OTH
     };
+#if !NEXUS_COMMAND_EXCLUDE_WATCH
     NexusTargetStats targetWatchlist[8];
     uint8_t watchlistCount = 0;
+#endif
 
     struct ReplyContext {
         uint32_t to = 0xFFFFFFFF;
@@ -446,7 +475,16 @@ public:
         bool phoneOnly = false;
         bool copyToPhone = true;
     };
-    ReplyContext traceReply, netscanReply, clientscanReply, noiseReply;
+    ReplyContext traceReply;
+#if !NEXUS_COMMAND_EXCLUDE_CLIENTSCAN
+    ReplyContext clientscanReply;
+#endif
+#if !NEXUS_COMMAND_EXCLUDE_NOISE
+    ReplyContext noiseReply;
+#endif
+#if !NEXUS_COMMAND_EXCLUDE_NETSCAN
+    ReplyContext netscanReply;
+#endif
     bool sendReply(const ReplyContext &context, const char *message, size_t length, bool reliable = true);
 
 #if NEXUS_ENABLE_JENCORE_SNIFFER
@@ -933,6 +971,11 @@ public:
     uint8_t relay_drop_mask[32] = {0}; // 256 bits
     uint8_t ignore_dupe_relay_mask[32] = {0}; // 256 bits
 
+#if NEXUS_COMMAND_EXCLUDE_ZEROHOP
+    // zero_hop_config / zero_hop_mask stay for the vault and for ROOF_SPLIT's indoor list; ZH itself is off.
+    bool isZeroHopEnabled() { return false; }
+    bool isZeroHopNode(uint8_t relay_id) { return (zero_hop_mask[relay_id / 8] & (1 << (relay_id % 8))) != 0; }
+#else
     bool isZeroHopEnabled() { return (zero_hop_config & 0x01) != 0; }
     bool shouldPreserveTelemetry() { return (zero_hop_config & 0x02) != 0; }
     bool shouldPreservePosition() { return (zero_hop_config & 0x04) != 0; }
@@ -988,6 +1031,7 @@ public:
     // isZeroHopNode()). *label always receives the view name; returns false
     // on an unknown token so the caller can report usage.
     const uint8_t *zeroHopListMask(const char *target, bool *valid, const char **label);
+#endif // NEXUS_COMMAND_EXCLUDE_ZEROHOP
 
     bool isRelayDropped(uint8_t relay_id) {
         return (relay_drop_mask[relay_id / 8] & (1 << (relay_id % 8))) != 0;
@@ -1337,7 +1381,9 @@ private:
         uint32_t direct;
         uint32_t relayed;
     };
+#if !NEXUS_COMMAND_EXCLUDE_RELAYSTATS
     NexusRelayCounter relay_stats[256];
+#endif
 
     // CR Distribution: [CR_index 0..3 -> CR 5/6/7/8][direct|relayed]
     // Counts wire-byte-coded LoRa coding rates 1..4 (short interleave, SX126x/RF95).
@@ -1345,9 +1391,11 @@ private:
     uint32_t cr_stats[4][2] = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
 
     // SIGINT Analysis: Hop Matrix & Port Stats
+#if !NEXUS_COMMAND_EXCLUDE_PACKETSTATS
     uint32_t nexus_hop_matrix[8][8]; // [StartHops][UsedHops]
     uint32_t nexus_port_stats[32];   // Top 32 port categories
     uint32_t nexus_port_bytes[32] = {0}; // Per-port byte sum (v265)
+#endif
 
     // Firewall Statistics
   public:
@@ -1495,7 +1543,9 @@ private:
     // since that clear. This avoids the 256-B + 2-KB snapshot arrays the
     // old delta-since-last-call model needed.
     uint32_t sps_last_clear_ms = 0;
+#if !NEXUS_COMMAND_EXCLUDE_CHS
     uint32_t schs_last_clear_ms = 0;
+#endif
     uint32_t rx_total_count = 0;     // Total wire packets seen (LoRa + UDP)
 
     // Replay protection for /nexus commands (Nexus-28004, 2026-08-31).
@@ -1529,8 +1579,10 @@ private:
     }
 
     // Channel Stats (v234)
+#if !NEXUS_COMMAND_EXCLUDE_CHS
     uint32_t channel_stats[256] = {0};
     uint32_t channel_bytes[256] = {0}; // Per-channel byte sum (v265)
+#endif
 
     // MQTT Stats (v235)
     uint32_t mqtt_ok_on = 0;       // OK_TO_MQTT = true
@@ -1543,10 +1595,13 @@ private:
     uint32_t freqscan_to = 0;
     uint32_t freqscan_ch = 0;
     uint32_t freqscan_reply_id = 0;
+#if !NEXUS_COMMAND_EXCLUDE_NOISE
     meshtastic_Config_LoRaConfig freqscan_backup;
+#endif
 
     // Tactical Noise Floor sampling state
-    bool noise_sampling_active = false;
+    bool noise_sampling_active = false; // stays false when NOISE is excluded
+#if !NEXUS_COMMAND_EXCLUDE_NOISE
     uint32_t noise_sampling_start = 0;
     uint32_t noise_sampling_next = 0;
     uint32_t noise_sampling_to = 0;
@@ -1555,6 +1610,7 @@ private:
     float noise_samples[100];
     uint8_t noise_sample_count = 0;
     uint16_t noise_retry_count = 0;
+#endif
 
     uint64_t gpio_watch_mask = 0;
     uint64_t gpio_watch_prev = 0;
@@ -1639,9 +1695,11 @@ struct NexusSignalEntry {
     uint8_t hop_start;
 };
 static_assert(sizeof(NexusSignalEntry) == 24, "NexusSignalEntry: keep the fields ordered by size");
+#if !NEXUS_COMMAND_EXCLUDE_PACKETSTATS
 inline NexusSignalEntry nexus_sigint_log[32] = {};
 inline uint8_t nexus_sigint_idx = 0;
 inline uint8_t nexus_sigint_count = 0;
+#endif
 
 struct NexusNetScanEntry { // fields by size: 16 B, was 20
     uint32_t nodeID;
@@ -1651,8 +1709,10 @@ struct NexusNetScanEntry { // fields by size: 16 B, was 20
     uint8_t relay;
 };
 static_assert(sizeof(NexusNetScanEntry) == 16, "NexusNetScanEntry: keep the fields ordered by size");
+#if !NEXUS_COMMAND_EXCLUDE_NETSCAN
 inline NexusNetScanEntry nexus_netscan_db[50] = {};
 inline uint8_t nexus_netscan_count = 0;
+#endif
 
 } // namespace meshtastic
 

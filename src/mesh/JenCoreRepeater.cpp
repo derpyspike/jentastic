@@ -1482,28 +1482,25 @@ bool JenCoreRepeater::setIdentitySeed(const uint8_t seed[32])
     return true;
 }
 
-size_t JenCoreRepeater::buildAdvert(uint8_t *out, size_t outLen, const char *name, uint32_t timestamp, bool flood)
+uint16_t JenCoreRepeater::ownFirmwareTag()
+{
+    constexpr uint16_t build = ::nexus::jen_core_policy::versionBuild(xstr(APP_VERSION_SHORT));
+    static_assert(build / 100 <= ::nexus::jen_core_policy::ADVERT_TAG_MAX_PATCH, "upstream patch does not fit the advert tag");
+    return ::nexus::jen_core_policy::advertTag(build);
+}
+
+size_t JenCoreRepeater::buildAdvert(uint8_t *out, size_t outLen, const char *name, uint32_t timestamp, bool flood,
+                                    uint16_t feat2)
 {
     if (!hasIdentityKey)
         return 0;
 
     // PRIVACY: never set ADV_LATLON_MASK or write coordinates here. JenCore adverts carry no position
     // unless an operator explicitly configures it in JENCORE (manual); never inherit Meshtastic position/GPS.
-    // App data: type byte (our node type, with the name flag when there is a name), then the UTF-8 name.
+    // App data: type, FEAT2 (the ADVTAG firmware tag) when given, then the name (JenCorePolicy.h encodeAdvertData).
+    static_assert(::nexus::jen_core_policy::ADVERT_DATA_MAX == MAX_ADVERT_DATA_SIZE, "advert app data size");
     uint8_t appData[MAX_ADVERT_DATA_SIZE];
-    size_t appLen = 1;
-    appData[0] = nodeType;
-    if (name && name[0] != 0) {
-        size_t nameLen = strlen(name);
-        if (nameLen > MAX_ADVERT_DATA_SIZE - 1)
-            nameLen = MAX_ADVERT_DATA_SIZE - 1;
-        // Never cut a multi-byte character in half: back off to a UTF-8 lead byte.
-        while (nameLen > 0 && nameLen < strlen(name) && ((uint8_t)name[nameLen] & 0xC0) == 0x80)
-            nameLen--;
-        appData[0] |= MC_ADV_NAME_MASK;
-        memcpy(&appData[appLen], name, nameLen);
-        appLen += nameLen;
-    }
+    const size_t appLen = ::nexus::jen_core_policy::encodeAdvertData(nodeType, feat2, name, appData);
 
     const size_t total = 2 + MC_PUB_KEY_SIZE + 4 + MC_SIGNATURE_SIZE + appLen;
     if (outLen < total)
