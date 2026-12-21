@@ -7,6 +7,8 @@
 // signed 24-bit Hz) read from the wrong bytes, unsigned, or sign-extended from the wrong bit.
 // /nexus CONVOLUTIONAL's argument mapped to the wrong raw coding rate (CR8/CR9 swapped, or a classic or
 // long-interleaved value sent instead), or a bad argument read as OFF.
+// A custom config pinned to its own frequency (SETLORA, FREQSCAN) clamped to the region's span, so the radio ran another
+// bandwidth than the one asked for.
 
 #include "Channels.h"
 #include "DisplayFormatters.h"
@@ -506,6 +508,42 @@ static void test_clampConfigLora_mediumTurboValidForUS()
     RadioInterface::clampConfigLora(cfg);
 
     TEST_ASSERT_EQUAL(meshtastic_Config_LoRaConfig_ModemPreset_MEDIUM_TURBO, cfg.modem_preset);
+}
+
+// A custom config pinned to its own frequency keeps its bandwidth: /nexus SETLORA and FREQSCAN use 500 kHz at 865 MHz while
+// the region is EU_868 (250 kHz wide). The radio must run what was asked; the old span check silently turned it into 250.
+static void test_clampConfigLora_pinnedCustomFrequencyKeepsItsBandwidth()
+{
+    meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+    cfg.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    cfg.use_preset = false;
+    cfg.spread_factor = 9;
+    cfg.coding_rate = 5;
+    cfg.bandwidth = 500;
+    cfg.override_frequency = 865.0f;
+
+    TEST_ASSERT_TRUE(RadioInterface::validateConfigLora(cfg));
+    RadioInterface::clampConfigLora(cfg);
+    TEST_ASSERT_EQUAL_UINT32(500, cfg.bandwidth);
+
+    config.lora = cfg;
+    testRadio->reconfigure();
+    TEST_ASSERT_FLOAT_WITHIN(0.01f, 500.0f, testRadio->getBw());
+}
+
+// Without a pinned frequency the region's slots apply, so a custom bandwidth wider than EU_868 is still clamped.
+static void test_clampConfigLora_unpinnedCustomTooWideIsClamped()
+{
+    meshtastic_Config_LoRaConfig cfg = meshtastic_Config_LoRaConfig_init_zero;
+    cfg.region = meshtastic_Config_LoRaConfig_RegionCode_EU_868;
+    cfg.use_preset = false;
+    cfg.spread_factor = 9;
+    cfg.coding_rate = 5;
+    cfg.bandwidth = 500;
+
+    TEST_ASSERT_FALSE(RadioInterface::validateConfigLora(cfg));
+    RadioInterface::clampConfigLora(cfg);
+    TEST_ASSERT_EQUAL_UINT32(250, cfg.bandwidth);
 }
 
 // -----------------------------------------------------------------------
@@ -1606,6 +1644,8 @@ void setup()
     RUN_TEST(test_clampConfigLora_inRangePinIsKept);
     RUN_TEST(test_clampConfigLora_mediumTurboInvalidForEU868);
     RUN_TEST(test_clampConfigLora_mediumTurboValidForUS);
+    RUN_TEST(test_clampConfigLora_pinnedCustomFrequencyKeepsItsBandwidth);
+    RUN_TEST(test_clampConfigLora_unpinnedCustomTooWideIsClamped);
     RUN_TEST(test_regionPresetMap_coversAllRegionsWithinBounds);
     RUN_TEST(test_regionPresetMap_matchesRegionTable);
     RUN_TEST(test_regionPresetMap_unsetCarriesUserprefsIntent);

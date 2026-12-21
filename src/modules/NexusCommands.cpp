@@ -561,19 +561,6 @@ static bool saveOwner()
     return nodeDB->saveToDisk(SEGMENT_DEVICESTATE | SEGMENT_NODEDATABASE) && !freeze_device;
 }
 
-// AdminModule replaces a bandwidth the region can't hold with the region's default, so refuse it here and say so.
-static bool bandwidthTooWide(meshtastic_Config_LoRaConfig_RegionCode code, uint16_t bwCode, char *reply, size_t replySize)
-{
-    const RegionInfo *region = getRegion(code);
-    const float spanKHz = (region->freqEnd - region->freqStart) * 1000.0f;
-    const float slotKHz = clampBandwidthKHz(bwCodeToKHz(bwCode)) + (region->profile->spacing + region->profile->padding * 2) * 1000.0f;
-    if (slotKHz <= spanKHz + 0.5f)
-        return false;
-    snprintf(reply, replySize, "JT: Not set: %s is %.0f kHz wide, too narrow for %.0f kHz.", region->name, spanKHz,
-             bwCodeToKHz(bwCode));
-    return true;
-}
-
 // One pin number that exists on this board. The cores ignore a pin they don't have, and the reply would still claim it.
 static bool parseGpioPin(const char *s, int32_t max, int32_t &pin)
 {
@@ -6216,8 +6203,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
 #endif
             }
 
-            if (bandMissing(targetFreq, replyMsg, sizeof(replyMsg)) ||
-                (targetFreq < 1000.0f && bandwidthTooWide(config.lora.region, targetBw, replyMsg, sizeof(replyMsg))))
+            if (bandMissing(targetFreq, replyMsg, sizeof(replyMsg)))
                 return;
 
             splitConfig.mode = newMode;
@@ -7952,8 +7938,6 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
                     snprintf(replyMsg, sizeof(replyMsg), "JT: Cannot set Sub-GHz preset on this single-band radio.");
                 } else if (isMiniUnsupported) {
                     snprintf(replyMsg, sizeof(replyMsg), "JT: Mini presets (BW 31.25 kHz) are not supported on this radio.");
-                } else if (bandwidthTooWide(target.region, target.bw, replyMsg, sizeof(replyMsg))) {
-                    // replyMsg says why
                 } else {
                     meshtastic_Config_LoRaConfig &lora = stageLoRaConfig();
                     lora.region = target.region;
@@ -8003,10 +7987,6 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         }
 
         if (sfOk && crOk && bwOk && freqOk && bandMissing(freq, replyMsg, sizeof(replyMsg))) {
-            // replyMsg says why
-        } else if (sfOk && crOk && bwOk && freqOk &&
-                   bandwidthTooWide((pendingLoRaConfig ? pendingConfig.payload_variant.lora : config.lora).region, bw, replyMsg,
-                                    sizeof(replyMsg))) {
             // replyMsg says why
         } else if (sfOk && crOk && bwOk && freqOk) {
             meshtastic_Config_LoRaConfig &lora = stageLoRaConfig();

@@ -1416,8 +1416,10 @@ bool RadioInterface::checkOrClampConfigLora(meshtastic_Config_LoRaConfig &loraCo
     // padding = gap at the beginning and end of the slots (0 for no padding)
     const float freqSlotWidth = newRegion->profile->spacing + (newRegion->profile->padding * 2) + (check_bw / 1000); // in MHz
 
-    // Check if the region supports the requested bandwidth
-    if ((newRegion->freqEnd - newRegion->freqStart) < freqSlotWidth) {
+    // Check if the region supports the requested bandwidth. A custom config pinned to its own frequency (Nexus SETLORA,
+    // FREQSCAN) may sit outside the region's slots, e.g. 863-870 or 870-874 MHz, so the region span doesn't bound it.
+    const bool pinnedCustom = loraConfig.override_frequency != 0 && !loraConfig.use_preset;
+    if (!pinnedCustom && (newRegion->freqEnd - newRegion->freqStart) < freqSlotWidth) {
         const float regionSpanKHz = (newRegion->freqEnd - newRegion->freqStart) * 1000.0f;
         snprintf(err_string, sizeof(err_string), "%s span %.0fkHz < requested %.0fkHz", newRegion->name, regionSpanKHz, check_bw);
         LOG_ERROR("%s", err_string);
