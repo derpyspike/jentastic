@@ -3516,6 +3516,10 @@ bool NodeDB::saveDeviceStateToDisk()
 
 bool NodeDB::saveNodeDatabaseToDisk()
 {
+    if (meshtastic::freeze_nodedb) { // the main loop and others call this directly, past saveToDisk()'s gate
+        LOG_DEBUG("NodeDB: freeze_nodedb active; nodes.proto not written");
+        return true;
+    }
     // Don't persist the node DB until this device has a PKI keypair
     // TODO: revisit when https://github.com/meshtastic/firmware/pull/10478 lands
 #if !(MESHTASTIC_EXCLUDE_PKI_KEYGEN || MESHTASTIC_EXCLUDE_PKI)

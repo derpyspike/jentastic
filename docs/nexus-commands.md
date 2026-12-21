@@ -206,7 +206,7 @@ IDR is used on Clients and Client Bases to ignore the dupes from a speciifc rela
 | `FUNIGNORE`| `FUNIGNORE <!id\|name>` | Force unignore node ID. | `JT: Forced node !<id> (<short>)` |
 | `IGNORED` | `IGNORED` | Lists all currently ignored nodes (paged). | Paging `Ignored`:<br>`!<id>:<short> ` per entry<br>Reply: `JT: Paging ignored to mesh...` |
 | **`NIGN`** | `NIGN` | Shows Nexus Ignore list (Extra Ignore List in addition to the upstream NodeDB one) — paged. | Paging `JT Ignores`:<br>`[<n>] !<id> (<short>)` per entry<br>Reply: `JT: Paging ignore list (<n> nodes)...` |
-| | `NIGN ADD <!id>` | Add node ID to Nexus Ignore table. | `JT: !<id> ADDED to ignores` / `JT: NIGN list full (64)` |
+| | `NIGN ADD <!id\|short>` | Add node to Nexus Ignore table. | `JT: !<id> ADDED to ignores` / `JT: NIGN list full (64)` |
 | | `NIGN REM <!id>` | Remove node ID from Nexus Ignore table (the subcommand is `REM`, **not** `DEL`; there is no `CLEAR`). | `JT: !<id> REMOVED` |
 | `DELNODE` | `DELNODE <!id>` | Delete a node entry entirely from NodeDB. | `JT: Node !<id> removed from DB` |
 
@@ -339,7 +339,7 @@ Again: The 2.8 already does this automatically, but if you wanna override it man
 | `SETPREAMBLE` / `SETPRE` | `SETPREAMBLE <len>` | Set custom preamble length (6-1024 symbols). Example: `SETPREAMBLE 16`. | `JT: Preamble Length set to <len>. Applying in 5s...` |
 | | `SETPREAMBLE` | Show active preamble override. | `JT Preamble Override: <len>` |
 | `SETSYNCWORD` / `SETSW` | `SETSYNCWORD <hex\|dec\|RESET>`| Set custom radio sync word (0x00-0xFF; `DEFAULT`/`DEF` are aliases of `RESET`, default 0x2B). Bare form queries. Example: `SETSW 0x12`. | `JT: Sync Word set to 0x<HEX>. Applying in 5s...`<br>`JT: Sync Word reset to default 0x2B. Applying in 5s...`<br>Query: `JT Sync Word: 0x<HEX> (Meshtastic default\|override)` |
-| `SETPOWER` / `SETPWR` / `SETTXPOWER` | `SETPOWER <dBm>` | Set radio transmit power in dBm (-9..31). Example: `SETPOWER 22`. | `JT: TX Power set to <dBm> dBm.` |
+| `SETPOWER` / `SETPWR` / `SETTXPOWER` | `SETPOWER <dBm>` | Set radio transmit power in dBm (-9..31; 0 = maximum). Example: `SETPOWER 22`. | `JT: TX Power set to <dBm> dBm.`<br>`JT: TX Power <dBm> dBm saved; radio chip at <n> dBm.` |
 | `GETTXPOWER` | `GETTXPOWER` | Read active and chip TX power settings. | `JT TX Power:`<br>`Active: <dBm> dBm`<br>`Chip: <dBm> dBm` |
 | `LNA` | `LNA` | Shows low-noise amplifier gain mode. (Heltec V4.3 specific) | `JT LNA: <status>` |
 | `SETLNA` | `SETLNA <mode>` | Configure LNA gain settings. | `JT: LNA set to <mode>` |
@@ -800,8 +800,8 @@ LR2021, so test both a `0x2B` and a `0x12` sender before relying on it.
 
 | Command | Subcommands / Syntax | Description & Examples | Exact Output / Template |
 |---------|----------------------|------------------------|-------------------------|
-| `NAME` | `NAME <long_name>` | Change device Long Name (DM/Targeted only). Assigns a **new node number** as a side effect. | `JT: Name set. New NodeNum assigned.` |
-| `OWNER` | `OWNER <short> <long>` | Change Short Name and Long Name simultaneously (**short first**, max 4 chars; rest is the long name). Example: `OWNER BASE BaseStation`. Also assigns a new node number. | `JT: Owner updated to <short> / <long>. New NodeNum assigned.` |
+| `NAME` | `NAME <long_name>` | Change device Long Name (DM/Targeted only) and save it. The node number does not change. | `JT: Name set to '<long>'.`<br>`JT: Name set to '<long>' (not saved).` |
+| `OWNER` | `OWNER <short> <long>` | Change Short Name and Long Name simultaneously (**short first**, max 4 chars; rest is the long name). Example: `OWNER BASE BaseStation`. Saved; the node number does not change. | `JT: Owner updated to <short> / <long>.` |
 | `HW` | `HW` | Reports board, MCU family and radio chip (with XTAL/TCXO clock type). | `JT HW:`<br>`Board: <board>`<br>`MCU: <mcu>`<br>`Radio: <radio> (XTAL\|TCXO)` |
 | `ACC` | `ACC` | Displays the last **accelerometer** motion sample (X/Y/Z in g) — *not* a crypto accelerator report. | `JT Motion (cached <ms>):`<br>`X: <x>g`<br>`Y: <y>g`<br>`Z: <z>g`<br>(or `JT Motion: No recent sample (ageMs=<n>, sensor present=<0/1>)`) |
 | `NODES` | `NODES [search]` | Paged full NodeDB listing (optional search filter). | Paging `NodeDB`:<br>`!<id>:<name>:<hops>:<snr>:<last>` per row<br>Reply: `JT: NodeDB results paged...` |
@@ -825,7 +825,7 @@ Tools for passive spectrum analysis, traffic metrics, neighbor surveys, and pack
 | Command | Subcommands / Syntax | Description & Examples | Exact Output / Template |
 |---------|----------------------|------------------------|-------------------------|
 | `NOISE` | `NOISE` | Starts a high-resolution RF noise floor measurement (async: ack first, report follows). | Ack: `JT: Noise snapshot started...`<br>Report: `Noise (<state>,R:<n>)`<br>`<freq>M/<bw>k`<br>`<25 raw samples>`<br>`Avg:<v> Min:<v> Max:<v>` |
-| `FREQSCAN` | `FREQSCAN <freq_MHz> <bw_kHz>` | Same as NOISE but on a specific frequency: hops there with TX disabled, measures, returns. Freq range 100-2500 MHz; BW must be 31, 62, 125, 250 or 500 kHz. Example: `FREQSCAN 868.0 250`. | Ack: `JT: FreqScan START (<freq>M/<bw>k). Deaf for 15s.`<br>Report: `JT FREQSCAN (<freq>M):` + noise body (Avg/Min/Max) |
+| `FREQSCAN` | `FREQSCAN <freq_MHz> <bw_kHz>` | Same as NOISE but on a specific frequency: hops there with TX disabled, measures, returns. Freq range 100-2500 MHz, within the bands of the radio; BW must be 31, 62, 125, 250 or 500 kHz. Example: `FREQSCAN 868.0 250`. | Ack: `JT: FreqScan START (<freq>M/<bw>k). Deaf for 15s.`<br>Report: `JT FREQSCAN (<freq>M):` + noise body (Avg/Min/Max) |
 | `NETSCAN` | `NETSCAN` | Performs 60-second background passive mapping of surrounding mesh transmitters. It does it by sending a zero-hop traceroute and then listening for any and all packets heard in the mesh, including unrelated ones.| Ack: `JT: NETSCAN started. Collecting for 60s...`<br>Report (paged): `JT NETSCAN (<n>):`<br>`ID,RSSI,SNR,FE,RY` + CSV rows |
 | `CLIENTSCAN` | `CLIENTSCAN [time]` | Identifies active repeating client devices. It uses the command confirmation as a test packet, and reports all the repeats it hears of that packet. Optionally you can specify the amount of time in seconds (1-600, default 100) you want it to wait for repeats.  | Ack: `JT: CLIENTSCAN Start (<n>s)`<br>Report: `JT CLIENTSCAN (!<id>):`<br>`RY,Delay,RSSI,H/S,SNR` + CSV row per heard repeat |
 | `RSSI` / `RS` | `RSSI` | Reports signal metrics (RSSI, SNR, Frequency Error, Coding Rate) plus hops/relay and OM/MQTT/UDP/PKI flags of last received packet. | `JT RSSI:`<br>`📡 Hops:<h>/<start> (Direct)\|Relay:<r>`<br>`📶 RSSI:<rssi> SNR:<snr>`<br>`🔬 Δf: <fe>Hz CR:<cr>`<br>`🌐 OM:<0/1> MQTT:<0/1> UDP:<0/1> PKI:<0/1> S:<sig-emoji>` |
@@ -842,7 +842,7 @@ Tools for passive spectrum analysis, traffic metrics, neighbor surveys, and pack
 | `MQTTSTATS` / `MQS` | `MQTTSTATS` | Classifies received packets by ok-to-MQTT bit / via-MQTT flag. *Not* gateway Rx/Tx counters. | `JT MQTT:`<br>`ON:<n>(<pct>%) MQTT:<n>(<pct>%)`<br>`OFF:<n>(<pct>%) Tot:<n>` |
 | `STATS` | `STATS` | Mesh router throughput metrics (Tx, Rx, bad, dup, relayed, cancelled, dropped, noise). | `JT STATS:`<br>`TX:<n> RX:<n>`<br>`Bad:<n>(<pct>%) Dp:<n>(<pct>%)`<br>`Relay:<n> Can:<n>`<br>`Drop:<n> Noise:<dbm>` |
 | `SEARCHKEY` | `SEARCHKEY <b64_pubkey>`| Search NodeDB for the node with this **exact 32-byte** public key (prefix search is not supported). | Paging rows `!<id>: <long> (<short>)`<br>Reply: `JT: Found <n> matching nodes` / `No matches found.` |
-| `SEARCHRELAY` / `SRELAY`| `SEARCHRELAY <hex\|0xhex\|dec>` | Find nodes in database that match a given 8-bit relay ID byte. Example: `SEARCHRELAY *A4`. | `JT Relay *<hex> Matches:`<br>`<short1>, <short2>...`<br>`JT Relay *<hex>: No matches in NodeDB` |
+| `SEARCHRELAY` / `SRELAY`| `SEARCHRELAY <hex>` | Find nodes in database that match a given 8-bit relay ID byte, always read as hex (`A4`, `*A4`, `0xA4`). Example: `SEARCHRELAY *A4`. | `JT Relay *<hex> Matches:`<br>`<short1>, <short2>...`<br>`JT Relay *<hex>: No matches in NodeDB` |
 | `RELAYS` / `RY` | `RELAYS [<hex>]` | All relay IDs heard on the mesh with nonzero stats (direct/relayed/total), paged — no top-10 truncation. `RELAYS <hex>` shows one relay. | Paging rows `*<hex> (<name>): D:<n> R:<n> T:<n>`<br>Reply: `JT: Paging RELAYS (<n> active) to mesh...`<br>Single: `Relay *<hex> (<name>) Stats:` / `Direct/Relayed/Total: <n>` |
 | `SORTEDRELAYSTATS` / **`SRY`** | `SORTEDRELAYSTATS [top-N]` | Complete sorted list of all active relays by packet count (optional top-N). | Paging rows `*<hex> (<name>): D:<n> R:<n> T:<n> (<pct>%)`<br>Reply: `JT: Paging sorted relay stats (<n> of <total> active)...` |
 | `PACKETSTATS` / `PS` | `PACKETSTATS` | Breakout of packets received by PortNum application type (paged; includes subtype breakdowns). | Paging `Packet Stats`:<br>`Total: <n> pkts (<bytes>)`<br>`<PORT>: <n> pkts (<pct>%) <bytes> (<pct>%)` per row<br>Reply: `JT: Paging packet stats...` |
@@ -850,7 +850,7 @@ Tools for passive spectrum analysis, traffic metrics, neighbor surveys, and pack
 | `CHANNELSTATS` / `CHS` | `CHANNELSTATS` | Traffic volume distribution across all 256 channel indexes seen (paged, with channel names). | Paging `Channel Stats`:<br>`Total: <n> pkts (<bytes>)`<br>`Ch<idx>(<name>): <n> pkts (<pct>%) <bytes> (<pct>%)` per row<br>Reply: `JT: Paging channel stats...` |
 | **`SORTEDCHANNELSTATS`** / **`SCHS`** | `SORTEDCHANNELSTATS [top-N]`| Sorted channel usage breakdown (optional top-N). | Reply: `JT: Paging sorted channel stats (<n> of <total> active)...` |
 | `TRACE` / `TR` | `TRACE <!id\|short>` | Run a real traceroute to the target node (async result). | `JT: Starting trace to !<id>...`<br>`JT: Trace busy. Try again.` / `JT: Trace failed to start` / `JT: Invalid trace target '<t>'` |
-| `SENDSTATUS` | `SENDSTATUS <text>` | Send freeform text (max 79 chars) as a Node Status message (`NODE_STATUS_APP`) on Ch 0. | `JT: Status sent (<n> chars)` / `JT: Empty status text` |
+| `SENDSTATUS` | `SENDSTATUS <text>` | Send freeform text (max 79 chars) as a Node Status message (`NODE_STATUS_APP`) on Ch 0. | `JT: Status sent (<n> chars)` / `JT: Status sent (79 chars, cut to the maximum)` / `JT: Not sent: <reason>` / `JT: Empty status text` |
 | `STATUSPS` | `STATUSPS [N]` | Build a top-N per-PortNum packet-volume summary (default 5) and send it as a Node Status message. | `JT: Status sent (<n> of <total> active ports, PS: <port>:<count>(<pct>%), ...)` / `JT: Status sent (no traffic)` |
 ---
 
@@ -925,7 +925,7 @@ Nexus stores its persistent configuration in an encrypted / versioned flash segm
 | | `FREEZE ON` | Freezes all filesystem writes (prevents flash wear or writes during testing). | `JT: All freezes ACTIVE. saveToDisk() blocked on every segment.`<br>`Use 'FREEZE OFF' to resume or 'DBFLUSH' to force-flush.` |
 | | `FREEZE OFF` | Unfreezes all subsystems, restoring normal flash persistence. | `JT: All freezes cleared. Normal save resumes.` |
 | | `FREEZE NODEFREEZE\|WARMFREEZE\|DEVICEFREEZE\|CONFIGFREEZE [ON\|OFF]` | Per-subsystem write freeze (note the subcommand names — `FREEZE NODEDB ON` does not work). Bare form shows current state. Also: `FREEZE STATUS`, legacy `DISK`, `DB`/`DBONLY`. | `JT: NodeDB freeze <ON\|OFF>. (Persist via /nexus SAVE.)` (analogous for `Warm`, `Device`, `Config`) |
-| `DBFLUSH` | `DBFLUSH` | Forces an immediate write of NodeDB to disk, bypassing active freeze flags. | `JT: DBFLUSH <OK\|FAILED> (freeze flags unchanged: nodedb=<0/1> warm=<0/1> device=<0/1> config=<0/1>).` |
+| `DBFLUSH` | `DBFLUSH` | Forces an immediate write of NodeDB, config, channels and device state to disk, bypassing active freeze flags. | `JT: DBFLUSH <OK\|FAILED> (freeze flags unchanged: nodedb=<0/1> warm=<0/1> device=<0/1> config=<0/1>).` |
 | `BD` | `BD` / `BD GET` | Query maximum broadcast reply / paging delay in seconds. | `JT BD: max delay = <u>s (range 100..<max>ms)` |
 | | `BD SET <1..300>` | Set broadcast reply / paging jitter delay (prevents packet collisions on dense meshes). Persisted via `SAVE`. | `JT BD: max delay set to <u>s (jitter 100..<max>ms). (RAM-only; /nexus SAVE to persist.)` |
 
@@ -938,12 +938,12 @@ Nexus stores its persistent configuration in an encrypted / versioned flash segm
 | `CHASH` / `CH` / `CHANNELS` | `CHASH` (aliases `CHANNELS`, `CHHASHES`) | Shows channels with 8-bit PSK hashes (name + hash only, no role). | `JT CHASH:`<br>`<n>:<name>(0x<hash>/<dec>) ...` |
 | | bare `CH` | Shows channels with role numbers (no hashes). | `JT CHANNELS:`<br>`<n>:<name>(<role>) ...` |
 | `SETCHNAME` | `SETCHNAME <idx\|name> <name>`| Rename channel at index `<idx>` (or by name). `USETCHNAME` skips trusted-channel protection. Example: `SETCHNAME 1 Ops`. | `JT: Ch <n> name set to '<name>'`<br>`JT: Error - Trusted channel protected.` |
-| `SETCHPSK` | `SETCHPSK <idx\|name> <psk>` | Set encryption key for channel `<idx>` — **base64 only** (no default/none/hex forms). `USETCHPSK` skips trusted-channel protection. | `JT: Ch <n> PSK updated (<len> bytes)`<br>`JT: Invalid Base64 PSK` |
-| `ADDCH` | `ADDCH <name> [psk]` | Add a new channel in the first available slot. | `JT: Added Ch <n> '<name>'` |
+| `SETCHPSK` | `SETCHPSK <idx\|name> <psk>` | Set encryption key for channel `<idx>` — **base64 only** (no default/none/hex forms), 1, 16 or 32 bytes. `USETCHPSK` skips trusted-channel protection. | `JT: Ch <n> PSK updated (<len> bytes)`<br>`JT: Invalid Base64 PSK (1, 16 or 32 bytes). Key unchanged.` |
+| `ADDCH` | `ADDCH <name> [psk]` | Add a new channel in the first available slot. Name up to 11 characters; `[psk]` is base64, 1, 16 or 32 bytes. | `JT: Added Ch <n> '<name>'`<br>`JT: Not added: <reason>` |
 | `DELCH` | `DELCH <idx\|name>` | Delete channel at index `<idx>` (Primary channel 0 cannot be deleted). Use `UDELCH` to skip trusted-channel protection. | `JT: Deleted Ch <n>`<br>`JT: Error - Cannot delete Primary (Index 0)`<br>`JT: Error - Trusted channel protected.` |
 | `CONFIG` | `CONFIG` | Return active operational configuration summary (role, broadcast intervals, flags, GPS/Fixed state, location). | `JT CONFIG:`<br>`Role: <role>`<br>`NI:<secs>s`<br>`TEL: D:<secs>s E:<secs>s P:<secs>s`<br>`POS:<secs>s(<flags>) Smart:<0/1>`<br>`GPS:<0/1> Fixed:<0/1> HM:<0/1> RM:<0/1>`<br>`Loc: <lat,lon/None>` |
-| `SETCONFIG` | `SETCONFIG` (bare) | Show accepted syntax and target options. | `JT SETCONFIG: NI\|TEL_D\|TEL_E\|TEL_P\|POS\|SMART\|FIXED\|GPS <val> \| LOC lat,lon` |
-| | `SETCONFIG NI <secs>` | Set NodeInfo broadcast interval in seconds. Example: `SETCONFIG NI 10800`. | `JT: Config updated.` |
+| `SETCONFIG` | `SETCONFIG` (bare) | Show accepted syntax and target options. | `JT SETCONFIG: NI\|TEL_D\|TEL_E\|TEL_P\|POS <secs> \| SMART\|FIXED\|GPS ON\|OFF \| LOC lat,lon` |
+| | `SETCONFIG NI <secs>` | Set NodeInfo broadcast interval in seconds. Example: `SETCONFIG NI 10800`. | `JT: Config updated.`<br>`JT: NI set to <n>s, the minimum.` |
 | | `SETCONFIG TEL_D <secs>` | Set Device Telemetry (battery, voltage, CPU, uptime) interval. Example: `SETCONFIG TEL_D 900`. | `JT: Config updated.` |
 | | `SETCONFIG TEL_E <secs>` | Set Environment Telemetry (temp, humidity, pressure) interval. Example: `SETCONFIG TEL_E 1800`. | `JT: Config updated.` |
 | | `SETCONFIG TEL_P <secs>` | Set Power Telemetry (INA219/INA226 current, bus voltage, power) interval. Example: `SETCONFIG TEL_P 900`. | `JT: Config updated.` |
@@ -951,7 +951,7 @@ Nexus stores its persistent configuration in an encrypted / versioned flash segm
 | | `SETCONFIG SMART <ON/OFF>` | Enable/disable Smart Position broadcast (motion/distance triggered). Example: `SETCONFIG SMART ON`. | `JT: Config updated.` |
 | | `SETCONFIG FIXED <ON/OFF>` | Enable/disable Fixed Position mode (disables live GPS queries). Example: `SETCONFIG FIXED ON`. | `JT: Config updated.` |
 | | `SETCONFIG GPS <ON/OFF>` | Enable or power down the onboard GPS/GNSS receiver hardware. Example: `SETCONFIG GPS OFF`. | `JT: Config updated.` |
-| | `SETCONFIG LOC <lat>,<lon>` | Set manual stationary fixed position coordinates. Example: `SETCONFIG LOC 49.15163,9.25764`. | `JT: Manual location set to <lat>,<lon>` |
+| | `SETCONFIG LOC <lat>,<lon>` | Set manual stationary fixed position coordinates, save them and broadcast them. Example: `SETCONFIG LOC 49.15163,9.25764`. | `JT: Manual location set to <lat>,<lon>`<br>`JT: Not set: <reason>` |
 | `SHARE` | `SHARE <node>` | Generates a Meshtastic **node-share contact** URL to share a specific Node from the NodeDB. | `JT SHARE (<short>): https://meshtastic.org/v/#<b64>` |
 | `INFRA` | `INFRA` | Lists all infrastructure nodes detected on the mesh (paged). | Paging `JT Infrastructure`:<br>`!<id>:<short>:<role>:H<hops>` per line<br>Reply: `JT: Paging infrastructure (<n> nodes)...` |
 | `MODULES` / `MOD` | `MODULES` | Lists all compiled and active Meshtastic firmware modules (paged). | Paging `JT Loaded Modules:`<br>`[<n>/<total>] <module>` per line<br>Reply: `JT: Paging <n> loaded modules...` |
@@ -974,14 +974,14 @@ Nexus stores its persistent configuration in an encrypted / versioned flash segm
 | `ENV` | `ENV` | Real-time environment sensor read (BME280 / SHT31 / BMP280). | `Temp:<t>C Hum:<h>% Pres:<p>hPa`<br>`Lux:<l> UV Index:<u>`<br>`JT ENV: No sensor data available` |
 | `POWER` | `POWER` | Real-time I2C power monitor polling (INA219 / INA226 / AXP192 / AXP2101). | `JT POWER:`<br>`V1:<v>V I1:<i>mA`<br>`[V2/V3 per channel]`<br>`ChU:<cu>% TxU:<tu>%`<br>(or `No Sensor Data`) |
 | `PMGT` | `PMGT` | Dumps power-management **config** (power-saving flag, shutdown / BT-wait / SDS / light-sleep / min-wake seconds). | `JT PMGT:`<br>`PS:<0/1> SD:<s> BT:<s>`<br>`SDS:<s> LS:<s> MW:<s>` |
-| | `PMGT SAVING\|SHUTDOWN\|BT_WAIT\|SDS\|LS\|MIN_WAKE\|ADC <val>` | Set individual power config values. | `JT: Power Config Updated.` / `JT PMGT: Unknown sub-command.` |
+| | `PMGT SAVING\|SHUTDOWN\|BT_WAIT\|SDS\|LS\|MIN_WAKE\|ADC <val>` | Set individual power config values. `LS`, `MIN_WAKE` and `BT_WAIT` only act on ESP32. | `JT: Power Config Updated.` / `JT PMGT: <name> only acts on ESP32. Not set.` / `JT PMGT: Unknown sub-command.` |
 | `WIFI` | `WIFI` | Shows WiFi connection status: SSID, RSSI, BSSID, IP. | `JT WIFI:`<br>`SSID:<ssid>`<br>`RSSI:<r> BSSID:<b>`<br>`IP:<ip>`<br>`JT WIFI: Not Connected (Status:<n>)` |
 | | `WIFI STATUS\|ON\|OFF\|SSID\|PSK [val]` | Configure WiFi. `STATUS` reports the stored PSK redacted as `[redacted]`. | `JT WIFI STATUS:`<br>`SSID:<ssid>`<br>`PSK:[redacted]`<br>`RSSI:<r> BSSID:<b>`<br>`IP:<ip>`<br>`JT: WiFi Config Updated.` |
 | `WIFIOTA` / `OTA` | `WIFIOTA` | ESP32 OTA firmware metadata (paged). Non-ESP32 replies `JT WIFIOTA:` / `Only available on ESP32`. | Paging `JT WiFiOTA Info:`:<br>`  Partition/Available/Kind/Project/`<br>`  Version/Built/IDF/SHA256: ...`<br>Reply: `JT: Paging WiFiOTA info...` |
 | `MCUINFO` / `MCU` | `MCUINFO` | Chip/core/flash/heap/die-temp/boot/MAC/RNG/uptime (paged). | Paging `JT MCU Info:`:<br>`  Platform/Features/Flash/IDF/CPU/`<br>`  Heap/DieTemp/Boot/MAC/RNG/Up-time: ...`<br>Reply: `JT: Paging MCU info...` |
 | `SENSORS` | `SENSORS` | Enumerates all active I2C sensors detected on the bus and their live readings (paged). | Paging `JT Sensors:`:<br>`  I2C (<n> detected):`<br>`  - <name> @0x<addr> (<ok>)`<br>`  Power (live) / Env (live) / GPS: ...`<br>Reply: `JT: Paging sensors...` |
 | `GPIO` | `GPIO` | Shows accepted syntax (bare form does **not** show pin states). | `JT: GPIO <W\|R\|M\|WATCH> <pin> [val]` |
-| | `GPIO W <pin> <H\|L>` | Set GPIO pin state. Example: `GPIO W 12 H`. | `JT: GPIO <pin> set to <HIGH\|LOW>` |
+| | `GPIO W <pin> <H\|L>` | Set GPIO pin state (`HIGH`/`LOW`, `ON`/`OFF`, `1`/`0` also work). Example: `GPIO W 12 H`. | `JT: GPIO <pin> set to <HIGH\|LOW>`<br>`JT: Invalid Pin '<pin>' for this board` |
 | | `GPIO R <pin>` | Read GPIO pin state. | `JT: GPIO <pin> is <HIGH\|LOW>` |
 | | `GPIO M <pin> <IN\|OUT\|PU>` | Set pin mode (input / output / pull-up). | — |
 | | `GPIO WATCH <pin\|OFF>` | Enable or disable interrupt-driven change notification on a GPIO pin (pins 0-63; re-issuing on a watched pin unwatches it). | `JT: Watching GPIO <pin>` / `JT: Unwatched GPIO <pin>` / `JT: GPIO Watching DISABLED` |
@@ -990,7 +990,7 @@ Nexus stores its persistent configuration in an encrypted / versioned flash segm
 | `RAM` / `MEM` | `RAM` | Full memory diagnostic: heap, PSRAM, Nexus bss size, FreeRTOS stack watermark. | `HEAP U:<u> F:<f> T:<t> MB:<maxblk>`<br>`PSRAM U:<u> F:<f> T:<t>`<br>`NEXUS bss:<size>`<br>`STACK <task> free:<words> words` |
 | `TA` (alias `TL`) | `TA [ON\|OFF] [mode-0-2]`| Trace Alert: notifies when another node targets this device with TraceRoute. Mode is a positional integer (no `MODE` keyword): 0=Direct only, 1=Relayed only, 2=All. | `JT: Trace Alert <ON\|OFF> (Mode: <m>)` |
 | `META_ALERT` / `MA` | `META_ALERT [ON\|OFF] [mode-0-2]`| Metadata Alert: notifies when another node requests this device's metadata (same positional mode syntax). | `JT: Meta Alert <ON\|OFF> (Mode: <m>)` |
-| `INALM` | `INALM [ON\|OFF\|1\|0]` | Toggle 'INA Legacy Math' power computation (not an alarm threshold despite the name). **Was made specifically for version 2.7.23, doesn't make much sense for other versions, but is there regardless.** | `JT INA Legacy Math: <ON\|OFF>`<br>`JT: INA Legacy Math set to <ON\|OFF>.` |
+| `INALM` | `INALM [ON\|OFF\|1\|0]` | Toggle 'INA Legacy Math' power computation (not an alarm threshold despite the name). **Was made specifically for version 2.7.23, doesn't make much sense for other versions, but is there regardless.** | `JT INA Legacy Math: <ON\|OFF>`<br>`JT: INA Legacy Math has no effect on this version.` |
 | `METRICS` | `METRICS <node>` | Reports another node's last device metrics (battery voltage, channel utilization) from NodeDB. Requires a node argument. | `JT METRICS <id>:`<br>`Bat:<v>V ChU:<cu>% ...`<br>`JT: No metrics for <id>` |
 | `UTIL` | `UTIL` | Channel airtime utilization and transmit duty cycle percentages. | `JT UTIL:`<br>`ChUtil: <pct>%`<br>`TxUtil: <pct>%` |
 | `SYS` | `SYS` | System health summary: CPU die temperature, boot reason, heap usage. | `JT SYS:`<br>`DieTemp: <t>C`<br>`Boot: <reason>`<br>`Heap: <used>/<total>` |
@@ -1020,7 +1020,7 @@ Nexus stores its persistent configuration in an encrypted / versioned flash segm
 | `DU` / `DECODEURL` | `DU <url>` | Decode and parse a Meshtastic **node-share** URL (SharedContact payload: id, names, HW, role, public key). | `JT DU !<id>:`<br>`LName: <long>`<br>`SName: <short>`<br>`HW: <hw> Role: <role>`<br>`PK: <first2>..<last2>` |
 | `MQTT` | `MQTT` | Displays MQTT client status and current override mode. | `JT MQTT [<state>]:`<br>`Status: <status>`<br>`Mode: <mode>`<br>`Srv: <srv>`<br>`Map: <map>` |
 | | `MQTT <DEFAULT\|ALWAYS\|STRICT>` | Set MQTT override mode (`ALWAYS`=`ALWAYS-UPLOAD`/`1`, `STRICT`=`STRICT-PRIVACY`/`2`, `DEFAULT`=`0`). Note: `STATUS`/`CONNECT` are **not** valid subcommands. | `JT: MQTT Override set to <mode>` / `JT: Invalid MQTT Mode (DEFAULT\|ALWAYS\|STRICT)` |
-| `SENDPOS` | `SENDPOS` | Inject current GPS position to DM or channel. | `JT: Position injected to <DM\|Channel>` |
+| `SENDPOS` | `SENDPOS` | Inject current GPS position to DM or channel. | `JT: Position injected to <DM\|Channel>`<br>`JT: Not sent: <reason>` |
 | `SENDMYNODE` / `SENDNODE` | `SENDMYNODE` (aliases `SMN`, `SMI`, `SENDMYINFO`) | Broadcast **this node's** NodeInfo packet immediately (options `C <ch>`, `H <hl> <hs>`, `M`). | `JT: NodeInfo injected for !<id> on Ch:<n> (<name>)<opts>` |
 | | `SENDNODE <!id\|short>` (alias `SN`) | Inject **another node's** NodeInfo from NodeDB (not a self-broadcast). | `JT: NodeInfo injected for !<id> on Ch:<n> (<name>)<opts>`<br>`JT: Node <id> not in DB or invalid` |
 | `ZH` | `ZH [ADD <id>\|DEL <id>\|SYNC\|LIST\|...]` | Zero-Hop routing group management — full subcommand table in [§4](#4-zero-hop-routing-zh). Note: removal is `DEL`, not `REM`. | `JT: ZH ID 0x<hex> <ADDED\|REMOVED>` |
@@ -1039,14 +1039,14 @@ Nexus stores its persistent configuration in an encrypted / versioned flash segm
 | | `MACRO RUN <name>` / **`MR <name>`** | Execute stored macro sequence **by name**. | `JT: Running macro sequence '<name>'...` (multi-step)<br>`JT: Executing macro '<name>'...` (single) |
 | | `MACRO DEL <name>` | Delete macro by name. | `JT: Macro deleted` / `JT: Macro not found` |
 | `GROUP` | `GROUP LIST` | List the 4 group name slots (these are just names; groups do not store node membership). | `JT Groups: [g1] [g2] [g3] [g4]` |
-| | `GROUP ADD <name>` | Store a group name (max 8 chars) in the first free slot. | `JT: Group '<name>' ADDED to slot <n>` |
+| | `GROUP ADD <name>` | Store a group name (one word, max 8 chars) in the first free slot. | `JT: Group '<name>' ADDED to slot <n>` |
 | | `GROUP REM <name>` | Remove a group name from its slot. | `JT: Group slot <n> REMOVED` |
 | | `GROUP CLEAR` | Clear all 4 group slots. | `JT: All groups CLEARED` |
 | `CRON` | `CRON LIST` | List active automated recurring task slots (8 slots max, paged). | Paging rows `[<n>] <PER\|SCH\|AT>:<val> -> <cmd>`<br>Reply: `JT: Paging CRON list...` |
 | | `CRON ADD PER <secs> <cmd>` | Run `<cmd>` every `<secs>` **seconds** (minimum 60). Example (every 30 min): `CRON ADD PER 1800 NOISE`. Slot auto-allocated. | `JT: CRON Job <n> ADDED.` |
 | | `CRON ADD SCH HH:MM <cmd>` | Run `<cmd>` daily at `HH:MM`. | `JT: CRON Job <n> ADDED.` |
 | | `CRON ADD AT <val> <cmd>` | One-shot scheduled run. | `JT: CRON Job <n> ADDED.` |
-| | `CRON REM <id>` | Remove cron job `<id>`. | `JT: CRON Job <n> REMOVED.` |
+| | `CRON REM <id>` | Remove cron job `<id>`. | `JT: CRON Job <n> REMOVED.`<br>`JT: No CRON Job <n>.` |
 
 ---
 

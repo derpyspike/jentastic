@@ -2612,11 +2612,12 @@ void RadioLibInterface::setStandby()
 // Nexus port (Nexus-28001, 2026-08-16): read NexusModule::syncword_override (vault v40) and
 // apply to the subclass syncWord member. Called from RadioInterface::applyModemConfig() at
 // boot AND on every LoRa re-config (including the deferred apply triggered by /nexus
-// SETSYNCWORD). syncword_override == 0 leaves the default 0x2b in place.
+// SETSYNCWORD). syncword_override == 0 puts the default back: an earlier override may still be in syncWord.
 void RadioLibInterface::applyNexusSyncwordOverride()
 {
-    if (meshtastic::nexusModule && meshtastic::nexusModule->syncword_override != 0) {
-        syncWord = meshtastic::nexusModule->syncword_override;
+    if (meshtastic::nexusModule) {
+        const uint8_t override = meshtastic::nexusModule->syncword_override;
+        syncWord = override ? override : kDefaultSyncWord;
     }
 }
 
