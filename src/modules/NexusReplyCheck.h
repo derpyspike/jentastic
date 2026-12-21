@@ -106,24 +106,25 @@ inline bool isChannelKeyLength(size_t bytes)
 }
 
 /// Why sendToMesh() did not send, or nullptr if the packet is on its way. Router returns Routing_Error values through the
-/// same int, and some collide with ERRNO_*: txOff and toUs tell those apart.
-inline const char *sendFailure(int err, bool outputBlocked, bool txOff, bool toUs)
+/// same int, and two collide with ERRNO_*: 33 is NO_INTERFACES or NOT_AUTHORIZED, 34 is DISABLED or PKI_FAILED. radioDown
+/// (why the radio can't send: TX off, transparent mode, JenWAN, no radio; nullptr when it can) tells them apart.
+inline const char *sendFailure(int err, bool outputBlocked, const char *radioDown, bool toUs)
 {
     if (outputBlocked)
         return "blocked by OUTDROP";
     if (err == ERRNO_OK || (err == ERRNO_SHOULD_RELEASE && toUs))
         return nullptr;
-    if (txOff)
-        return "transmitter is off";
+    if (radioDown)
+        return radioDown;
     switch (err) {
-    case ERRNO_NO_INTERFACES:
-        return "no radio";
+    case meshtastic_Routing_Error_NOT_AUTHORIZED: // == ERRNO_NO_INTERFACES, which radioDown covers
+        return "this channel does not carry coordinates";
+    case meshtastic_Routing_Error_PKI_FAILED: // == ERRNO_DISABLED, which radioDown covers
+        return "encryption failed";
     case meshtastic_Routing_Error_DUTY_CYCLE_LIMIT:
         return "duty cycle limit reached";
     case meshtastic_Routing_Error_PKI_SEND_FAIL_PUBLIC_KEY:
         return "no public key for that node";
-    case meshtastic_Routing_Error_PKI_FAILED:
-        return "encryption failed";
     case meshtastic_Routing_Error_TOO_LARGE:
         return "message too long";
     case meshtastic_Routing_Error_NO_CHANNEL:

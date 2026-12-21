@@ -1320,7 +1320,7 @@ private:
     DeferredJob deferredJobs[kDeferredJobSlots];
     uint8_t deferredJobHead = 0, deferredJobCount = 0;
     concurrency::Lock deferredJobLock;
-    bool deferJob(const DeferredJob &job);
+    bool deferJob(const DeferredJob &job, int *slot = nullptr); // slot: where it was queued
     // A command run from inside another (a direct macro) goes through runOnce(): run in place it would
     // put a second dispatcher frame on the stack. False when out of memory or the queue is full.
     bool deferCommand(const meshtastic_MeshPacket &request, const char *cmd, bool isBroadcast, uint32_t replyId,
@@ -1329,6 +1329,7 @@ private:
     void runDeferredJob(const DeferredJob &job);
     // Set by a command whose queued job decides the outcome: finishNexusCommandReply() then hands the reply to that job.
     bool replyAwaitsJob = false;
+    int replyJobSlot = -1; // the queue slot of that job: later jobs of the same command must not take its reply
     bool attachReplyToJob(const ReplyContext &context, const char *text);
     void confirmJob(const DeferredJob &job, const char *failure);
 

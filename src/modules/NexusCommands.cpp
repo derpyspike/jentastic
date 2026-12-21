@@ -492,14 +492,17 @@ static void onNexusTraceResult(const String &result, int8_t rssi, float freqErr,
     nexusModule->trace_reply_to = 0; // Clear
 }
 
-bool NexusModule::deferJob(const DeferredJob &job)
+bool NexusModule::deferJob(const DeferredJob &job, int *slot)
 {
     {
         concurrency::LockGuard g(&deferredJobLock);
         if (deferredJobCount >= kDeferredJobSlots)
             return false;
-        deferredJobs[(deferredJobHead + deferredJobCount) % kDeferredJobSlots] = job;
+        const int at = (deferredJobHead + deferredJobCount) % kDeferredJobSlots;
+        deferredJobs[at] = job;
         deferredJobCount++;
+        if (slot)
+            *slot = at;
     }
     setIntervalFromNow(0);
     return true;
@@ -531,7 +534,7 @@ bool NexusModule::deferSend(meshtastic_MeshPacket *p)
         return false;
     DeferredJob job;
     job.packet = p;
-    if (deferJob(job)) {
+    if (deferJob(job, &replyJobSlot)) {
         replyAwaitsJob = true;
         return true;
     }
@@ -590,13 +593,15 @@ bool NexusModule::attachReplyToJob(const ReplyContext &context, const char *text
     if (!copy)
         return false;
     concurrency::LockGuard g(&deferredJobLock);
-    if (deferredJobCount == 0) {
+    // The job this command queued for its reply: still waiting, a send, and without a reply yet
+    const int age = (replyJobSlot - deferredJobHead + kDeferredJobSlots) % kDeferredJobSlots;
+    DeferredJob *job = replyJobSlot >= 0 && age < deferredJobCount ? &deferredJobs[replyJobSlot] : nullptr;
+    if (!job || job->kind == DeferredKind::Command || job->command) {
         free(copy);
         return false;
     }
-    DeferredJob &job = deferredJobs[(deferredJobHead + deferredJobCount - 1) % kDeferredJobSlots];
-    job.reply = context;
-    job.command = copy;
+    job->reply = context;
+    job->command = copy;
     return true;
 }
 
@@ -644,14 +649,23 @@ void NexusModule::runDeferredJob(const DeferredJob &job)
     case DeferredKind::Packet: {
         const bool toUs = isToUs(job.packet);
         const bool isNetscan = job.packet->decoded.portnum == meshtastic_PortNum_TRACEROUTE_APP;
-        const bool txOff = !config.lora.tx_enabled || config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_UNSET;
+        // Why the radio can't send, read before the send: the errors that report it share numbers with routing errors
+        const char *radioDown = nullptr;
+        if (!RadioLibInterface::instance)
+            radioDown = "no radio";
+        else if (!config.lora.tx_enabled || config.lora.region == meshtastic_Config_LoRaConfig_RegionCode_UNSET)
+            radioDown = "transmitter is off";
+        else if (config.lora.transparent_mode)
+            radioDown = "transparent mode is on";
+        else if (RadioLibInterface::instance->isExternalRadioOwned())
+            radioDown = "the radio is in use by JenWAN";
         outputBlocked = false;
         int err = ERRNO_NO_INTERFACES;
         if (service)
             err = service->sendToMesh(job.packet);
         else
             packetPool.release(job.packet);
-        const char *failure = nexus::sendFailure(err, outputBlocked, txOff, toUs);
+        const char *failure = nexus::sendFailure(err, outputBlocked, radioDown, toUs);
 #if !NEXUS_COMMAND_EXCLUDE_NETSCAN
         if (failure && isNetscan)
             netscan_active = false; // nothing was sent: do not collect for 60 s
@@ -1244,6 +1258,7 @@ void NexusModule::handleNexusCommand(const meshtastic_MeshPacket &mp, const char
     }
     replySuppressed = false;
     replyAwaitsJob = false;
+    replyJobSlot = -1;
     dispatchNexusCommand(mp, cmd, isBroadcast, replyId, toPhoneOnly, redirect_depth, isDM);
     finishNexusCommandReply(mp, cmd, replyId, toPhoneOnly, isDM, pagingGenerationBefore);
 }
@@ -4509,7 +4524,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             valid = adminModule && nexus::parseLatLon(valStr, lat, job.lon);
             if (valid) {
                 job.node = (uint32_t)lat;
-                replyAwaitsJob = deferJob(job);
+                replyAwaitsJob = deferJob(job, &replyJobSlot);
                 if (replyAwaitsJob)
                     snprintf(replyMsg, sizeof(replyMsg), "JT: Manual location set to %.5f,%.5f", lat * 1e-7, job.lon * 1e-7);
                 else
@@ -10145,7 +10160,7 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             job.kind = DeferredKind::Position;
             job.node = isDM ? mp.from : NODENUM_BROADCAST;
             job.channel = mp.channel;
-            replyAwaitsJob = deferJob(job);
+            replyAwaitsJob = deferJob(job, &replyJobSlot);
             if (replyAwaitsJob)
                 snprintf(replyMsg, sizeof(replyMsg), "JT: Position injected to %s", isDM ? "DM" : "Channel");
             else

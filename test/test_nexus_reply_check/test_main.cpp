@@ -5,7 +5,7 @@
 // success reply. sendToMesh() results were ignored, so a DM to a node without a known key was reported as sent.
 //
 // Regressions guarded: a typo, a missing value or trailing text accepted as a number; coordinates off the globe; a key of
-// the wrong length stored; a packet that was not sent reported as sent.
+// the wrong length stored; a packet that was not sent reported as sent, or with the wrong reason.
 #include "modules/NexusReplyCheck.h"
 
 #include "TestUtil.h"
@@ -108,28 +108,37 @@ static void test_channel_key_lengths(void)
 
 static void test_a_packet_on_its_way_has_no_failure(void)
 {
-    TEST_ASSERT_NULL(sendFailure(ERRNO_OK, false, false, false));
-    TEST_ASSERT_NULL(sendFailure(ERRNO_SHOULD_RELEASE, false, false, true));
+    TEST_ASSERT_NULL(sendFailure(ERRNO_OK, false, nullptr, false));
+    TEST_ASSERT_NULL(sendFailure(ERRNO_SHOULD_RELEASE, false, nullptr, true));
 }
 
 static void test_a_packet_not_sent_has_a_reason(void)
 {
     // The output firewall drops the packet and still returns OK
-    TEST_ASSERT_EQUAL_STRING("blocked by OUTDROP", sendFailure(ERRNO_OK, true, false, false));
+    TEST_ASSERT_EQUAL_STRING("blocked by OUTDROP", sendFailure(ERRNO_OK, true, nullptr, false));
     TEST_ASSERT_EQUAL_STRING("no public key for that node",
-                             sendFailure(meshtastic_Routing_Error_PKI_SEND_FAIL_PUBLIC_KEY, false, false, false));
+                             sendFailure(meshtastic_Routing_Error_PKI_SEND_FAIL_PUBLIC_KEY, false, nullptr, false));
     TEST_ASSERT_EQUAL_STRING("duty cycle limit reached",
-                             sendFailure(meshtastic_Routing_Error_DUTY_CYCLE_LIMIT, false, false, false));
-    TEST_ASSERT_NOT_NULL(sendFailure(ERRNO_SHOULD_RELEASE, false, false, false));
-    TEST_ASSERT_NOT_NULL(sendFailure(ERRNO_UNKNOWN, false, false, false));
+                             sendFailure(meshtastic_Routing_Error_DUTY_CYCLE_LIMIT, false, nullptr, false));
+    TEST_ASSERT_NOT_NULL(sendFailure(ERRNO_SHOULD_RELEASE, false, nullptr, false));
+    TEST_ASSERT_NOT_NULL(sendFailure(ERRNO_UNKNOWN, false, nullptr, false));
 }
 
-// ERRNO_DISABLED and Routing_Error_PKI_FAILED are the same number
-static void test_tx_off_and_failed_encryption_are_told_apart(void)
+// ERRNO_DISABLED and Routing_Error_PKI_FAILED are the same number, and so are ERRNO_NO_INTERFACES and NOT_AUTHORIZED. Only
+// the radio's state tells them apart: without it, TX off read "encryption failed", transparent mode and JenWAN did too,
+// and the event-channel coordinate block read "no radio".
+static void test_colliding_codes_are_told_apart_by_the_radio_state(void)
 {
     TEST_ASSERT_EQUAL(ERRNO_DISABLED, meshtastic_Routing_Error_PKI_FAILED);
-    TEST_ASSERT_EQUAL_STRING("transmitter is off", sendFailure(ERRNO_DISABLED, false, true, false));
-    TEST_ASSERT_EQUAL_STRING("encryption failed", sendFailure(meshtastic_Routing_Error_PKI_FAILED, false, false, false));
+    TEST_ASSERT_EQUAL(ERRNO_NO_INTERFACES, meshtastic_Routing_Error_NOT_AUTHORIZED);
+    TEST_ASSERT_EQUAL_STRING("transmitter is off", sendFailure(ERRNO_DISABLED, false, "transmitter is off", false));
+    TEST_ASSERT_EQUAL_STRING("transparent mode is on", sendFailure(ERRNO_DISABLED, false, "transparent mode is on", false));
+    TEST_ASSERT_EQUAL_STRING("no radio", sendFailure(ERRNO_NO_INTERFACES, false, "no radio", false));
+    TEST_ASSERT_EQUAL_STRING("encryption failed", sendFailure(meshtastic_Routing_Error_PKI_FAILED, false, nullptr, false));
+    TEST_ASSERT_EQUAL_STRING("this channel does not carry coordinates",
+                             sendFailure(meshtastic_Routing_Error_NOT_AUTHORIZED, false, nullptr, false));
+    // A packet that went out is never blamed on the radio state
+    TEST_ASSERT_NULL(sendFailure(ERRNO_OK, false, "transmitter is off", false));
 }
 
 void setup()
@@ -146,7 +155,7 @@ void setup()
     RUN_TEST(test_channel_key_lengths);
     RUN_TEST(test_a_packet_on_its_way_has_no_failure);
     RUN_TEST(test_a_packet_not_sent_has_a_reason);
-    RUN_TEST(test_tx_off_and_failed_encryption_are_told_apart);
+    RUN_TEST(test_colliding_codes_are_told_apart_by_the_radio_state);
     exit(UNITY_END());
 }
 
