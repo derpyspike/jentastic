@@ -271,8 +271,8 @@ template <typename T> bool LR11x0Interface<T>::init()
         return false;
 
     LR11x0VersionInfo_t version;
-    res = lora.getVersionInfo(&version);
-    if (res == RADIOLIB_ERR_NONE) {
+    // Own variable, as LR20x0 does: assigning to res would erase a begin() error and let init() succeed
+    if (lora.getVersionInfo(&version) == RADIOLIB_ERR_NONE) {
         // INFO, not radio debug: a transceiver firmware too old for a preset is otherwise invisible in a normal log
         LOG_INFO("LR11x0 Device %d, HW %d, FW %d.%d, WiFi %d.%d, GNSS %d.%d", version.device, version.hardware, version.fwMajor,
                  version.fwMinor, version.fwMajorWiFi, version.fwMinorWiFi, version.fwGNSS, version.almanacGNSS);
