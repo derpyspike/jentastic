@@ -2457,7 +2457,8 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
         bool prevDevice  = freeze_device;
         bool prevConfig  = freeze_config;
         freeze_nodedb = freeze_warm = freeze_device = freeze_config = false;
-        bool ok = nodeDB->saveToDisk(); // every segment, not only the node DB: the freezes cover them all
+        // The node DB only: CONFIGFREEZE and the others keep RAM-only changes off flash, and a flush must not store them
+        bool ok = nodeDB->saveNodeDatabaseToDisk();
         freeze_nodedb = prevNodedb;
         freeze_warm   = prevWarm;
         freeze_device = prevDevice;
@@ -11010,14 +11011,14 @@ void NexusModule::dispatchNexusCommand(const meshtastic_MeshPacket &mp, const ch
             config.lora.config_ok_to_mqtt = true;
             const bool saved = nodeDB->saveToDisk(SEGMENT_CONFIG) && !freeze_config;
             snprintf(replyMsg, sizeof(replyMsg), "JT: OKTOMQTT set to ON (%s; next outgoing packet will carry ok_to_mqtt=1)",
-                     saved ? "saved" : freeze_config ? "not saved: CONFIGFREEZE" : "not saved: flash write failed");
+                     saved ? "saved" : freeze_config ? "RAM only: CONFIGFREEZE" : "not saved: flash write failed");
         } else if (strcasecmp(p, "OFF") == 0 || strcasecmp(p, "FALSE") == 0 ||
                    strcasecmp(p, "DISABLE") == 0 || strcasecmp(p, "0") == 0) {
             LOG_INFO("Nexus: OKTOMQTT set to OFF");
             config.lora.config_ok_to_mqtt = false;
             const bool saved = nodeDB->saveToDisk(SEGMENT_CONFIG) && !freeze_config;
             snprintf(replyMsg, sizeof(replyMsg), "JT: OKTOMQTT set to OFF (%s; next outgoing packet will carry ok_to_mqtt=0)",
-                     saved ? "saved" : freeze_config ? "not saved: CONFIGFREEZE" : "not saved: flash write failed");
+                     saved ? "saved" : freeze_config ? "RAM only: CONFIGFREEZE" : "not saved: flash write failed");
         } else {
             snprintf(replyMsg, sizeof(replyMsg),
                 "JT OKTOMQTT: unknown arg '%s'\nUsage: OKTOMQTT [ON|OFF|STATUS]", p);
