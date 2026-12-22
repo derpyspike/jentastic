@@ -23,6 +23,7 @@
 #include "NodeDB.h"
 #include "RadioInterface.h"
 #include "TestUtil.h"
+#include "graphics/Screen.h" // MenuHandler.h uses OLEDDisplay without including it
 #include "graphics/draw/MenuHandler.h"
 #include "mesh/Channels.h"
 #include "mesh/CryptoEngine.h" // crypto global: the tests swap in a stub engine to drive key derivation
