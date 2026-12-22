@@ -250,6 +250,8 @@ void test_zero_length_payload_delivers_empty()
 }
 
 /// Verify two back-to-back frames in one burst deliver twice, in order, on both paths.
+/// The stream path takes one ToRadio per poll (StreamAPI::readStream), so that a client's burst cannot
+/// hold the main loop and the radio; the second frame must stay queued for the next poll, not be lost.
 void test_back_to_back_frames_deliver_in_order()
 {
     std::vector<uint8_t> first = {0x01, 0x02, 0x03};
@@ -261,8 +263,10 @@ void test_back_to_back_frames_deliver_in_order()
     InputScriptedStream stream;
     FramingStreamAPIShim streamApi(&stream);
     feedStreamPath(streamApi, stream, burst);
-    TEST_ASSERT_EQUAL_UINT(2, streamApi.deliveries.size());
+    TEST_ASSERT_EQUAL_UINT_MESSAGE(1, streamApi.deliveries.size(), "one ToRadio per poll");
     assertDeliveryAt(streamApi, 0, first);
+    streamApi.runOncePart(); // no new bytes: the rest of the burst is still waiting
+    TEST_ASSERT_EQUAL_UINT(2, streamApi.deliveries.size());
     assertDeliveryAt(streamApi, 1, second);
 
     InputScriptedStream unusedStream;

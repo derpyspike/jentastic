@@ -25,6 +25,7 @@
 #include "mesh/NodeDB.h"
 #include "mesh/RadioInterface.h"
 #include "mesh/ReliableRouter.h"
+#include "modules/NexusModule.h"
 #include "modules/RepeatScalingModule.h"
 #include "modules/RoutingModule.h"
 #include <cstdio>
@@ -487,7 +488,10 @@ void setUp(void)
     configureBehaviorChannels();
 }
 
-void tearDown(void) {}
+void tearDown(void)
+{
+    meshtastic::nexusModule = nullptr; // set only by the LATEBASE tests
+}
 
 // ===========================================================================
 // Group 1 - resolveLastByte (M1)
@@ -1530,30 +1534,54 @@ void test_router_late_ignores_non_lora_dupes(void)
     TEST_ASSERT_EQUAL_UINT32(0, mockIface->clampCount);
 }
 
-void test_client_base_favorite_clamps_on_lora_dupe(void)
+// Upstream always clamps a CLIENT_BASE favorite's dupe into the late window. Nexus does it only with
+// /nexus FEATURES LATEBASE, default off: CLIENT_BASE then repeats in the normal window. Guards the bit being
+// ignored in either direction. Needs a real module, as the gate reads the bit from it.
+static void installNexusModule(uint64_t features)
 {
-    MockRadioInterface *mockIface = installMockIface();
+    static meshtastic::NexusModule *module = new meshtastic::NexusModule(); // reachable for the whole run
+    module->setNexusFeaturesHex(features);
+    meshtastic::nexusModule = module; // tearDown() clears it
+}
+
+static meshtastic_MeshPacket clientBaseFavoriteDupe(meshtastic_MeshPacket_TransportMechanism transport)
+{
     config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
     mockNodeDB->addNode(kRemoteNode, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
-
     meshtastic_MeshPacket p = makeRebroadcastCandidate(NODENUM_BROADCAST);
     p.from = kRemoteNode;
-    p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA;
+    p.transport_mechanism = transport;
+    return p;
+}
+
+void test_client_base_favorite_without_latebase_does_not_clamp(void)
+{
+    MockRadioInterface *mockIface = installMockIface();
+    installNexusModule(0);
+    meshtastic_MeshPacket p = clientBaseFavoriteDupe(meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
+    shim->perhapsCancelDupe(&p);
+
+    TEST_ASSERT_EQUAL_UINT32(0, mockIface->cancelCount);
+    TEST_ASSERT_EQUAL_UINT32(0, mockIface->clampCount);
+}
+
+void test_client_base_favorite_with_latebase_clamps_on_lora_dupe(void)
+{
+    MockRadioInterface *mockIface = installMockIface();
+    installNexusModule(meshtastic::FEATURE_LATEBASE);
+    meshtastic_MeshPacket p = clientBaseFavoriteDupe(meshtastic_MeshPacket_TransportMechanism_TRANSPORT_LORA);
     shim->perhapsCancelDupe(&p);
 
     TEST_ASSERT_EQUAL_UINT32(0, mockIface->cancelCount);
     TEST_ASSERT_EQUAL_UINT32(1, mockIface->clampCount);
 }
 
+// LATEBASE on, or the clamp could not happen for any transport and this would prove nothing.
 void test_client_base_favorite_ignores_non_lora_dupes(void)
 {
     MockRadioInterface *mockIface = installMockIface();
-    config.device.role = meshtastic_Config_DeviceConfig_Role_CLIENT_BASE;
-    mockNodeDB->addNode(kRemoteNode, 0, true, 60, meshtastic_Config_DeviceConfig_Role_CLIENT, /*favorite=*/true);
-
-    meshtastic_MeshPacket p = makeRebroadcastCandidate(NODENUM_BROADCAST);
-    p.from = kRemoteNode;
-    p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MULTICAST_UDP;
+    installNexusModule(meshtastic::FEATURE_LATEBASE);
+    meshtastic_MeshPacket p = clientBaseFavoriteDupe(meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MULTICAST_UDP);
     shim->perhapsCancelDupe(&p);
 
     p.transport_mechanism = meshtastic_MeshPacket_TransportMechanism_TRANSPORT_MQTT;
@@ -1667,8 +1695,6 @@ void setup()
     printf("\n=== perhapsCancelDupe transport gating ===\n");
     RUN_TEST(test_router_late_clamps_on_lora_dupe);
     RUN_TEST(test_router_late_ignores_non_lora_dupes);
-    RUN_TEST(test_client_base_favorite_clamps_on_lora_dupe);
-    RUN_TEST(test_client_base_favorite_ignores_non_lora_dupes);
 
     // These replace the suite's capture radio, so they run after every test that reads nextHopRadio.
     printf("\n=== CLIENT_BASE favorite fill-in (M4) ===\n");
@@ -1684,6 +1710,12 @@ void setup()
     RUN_TEST(test_clientBase_self_favorite_keeps_cancel);
     RUN_TEST(test_clientBase_direct_message_keeps_cancel);
     RUN_TEST(test_client_role_ignores_favorite_neighbor);
+
+    // Last: these construct a NexusModule, which registers hooks that outlive the test.
+    printf("\n=== CLIENT_BASE LATEBASE feature bit ===\n");
+    RUN_TEST(test_client_base_favorite_without_latebase_does_not_clamp);
+    RUN_TEST(test_client_base_favorite_with_latebase_clamps_on_lora_dupe);
+    RUN_TEST(test_client_base_favorite_ignores_non_lora_dupes);
 
     int result = UNITY_END();
     airTimeFixture.reset();
