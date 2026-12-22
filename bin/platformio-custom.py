@@ -366,6 +366,12 @@ with open(jsonLoc) as f:
     jsonStr = re.sub("//.*","", f.read(), flags=re.MULTILINE)
     userPrefs = json.loads(jsonStr)
 
+# Unit tests assert the stock defaults, so a vendor's region, modem or channels must not reach them.
+# A suite that needs a USERPREFS_ value sets it in its own env (see [env:coverage-event-policy]).
+if "PIOTEST_RUNNING_NAME" in env:
+    testPrefs = ("USERPREFS_TZ_STRING", "USERPREFS_RINGTONE_RTTTL")
+    userPrefs = {k: v for k, v in userPrefs.items() if k in testPrefs}
+
 # Channels::initDefaultChannel() applies a configured index as a whole, so resolve per-field
 # optionality here: any field the vendor left out gets the value that function would have kept.
 MAX_NUM_CHANNELS = 8
